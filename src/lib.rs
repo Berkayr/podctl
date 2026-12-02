@@ -16,6 +16,7 @@ pub mod l2cap;
 pub mod lock;
 pub mod logging;
 pub mod model;
+pub mod sensors;
 pub mod xdg;
 
 pub use caps::{Capabilities, Model};

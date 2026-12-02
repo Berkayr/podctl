@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 
 use podctl::gestures::{self, Clock, Detection, Detector, Gesture, Reason, Sample, Verdict};
 use podctl::ipc::ErrorCode;
+use podctl::model::MovementStamp;
 use podctl::sensors::{self as wire, Scales, hr, service};
 use podctl::{Event, HeartRate, Response};
 
@@ -52,6 +53,7 @@ struct GestureLease {
 struct Inner {
     gesture_lease: Option<GestureLease>,
     next_lease_id: u64,
+    movement_seq: u64,
     heart_until: Option<Instant>,
     head_on: bool,
     heart_on: bool,
@@ -108,6 +110,7 @@ impl Default for Sensors {
             inner: Mutex::new(Inner {
                 gesture_lease: None,
                 next_lease_id: 0,
+                movement_seq: 0,
                 heart_until: None,
                 head_on: false,
                 heart_on: false,
@@ -237,6 +240,19 @@ impl Sensors {
 }
 
 impl Daemon {
+    pub(super) fn publish_movement(&self, event: impl FnOnce(MovementStamp) -> Event) {
+        // Build and send under the lease lock so all watchers see the same order.
+        let mut inner = self.sensors.lock();
+        inner.movement_seq += 1;
+        let stamp = MovementStamp {
+            run_id: self.movement_run_id.clone(),
+            seq: inner.movement_seq,
+            ts: super::monotonic_seconds() - self.monotonic_start,
+            monotonic_start: self.monotonic_start,
+        };
+        self.broadcast_event(event(stamp));
+    }
+
     /// Called on the AAP thread with every frame; cheap unless it is a
     /// sensor frame.
     pub fn sensor_frame(&self, buf: &[u8]) -> Vec<Outcome> {
@@ -598,12 +614,13 @@ impl Daemon {
                     test,
                     "gesture"
                 );
-                self.broadcast_event(Event::Gesture {
+                self.publish_movement(|stamp| Event::Gesture {
                     gesture: g,
                     action: g.action().to_string(),
                     peak_dps: detection.peak_dps,
                     test: Some(test),
                     test_session: test_session.map(|id| id.to_string()),
+                    stamp: Some(stamp),
                 });
                 // A test shows what is found and does nothing about it.
                 if !test {
@@ -733,32 +750,77 @@ mod tests {
 
         let stem = [0x04, 0x00, 0x04, 0x00, 0x19, 0x00, 0x07, 0x02];
         handle_packet(&daemon, &stem).await;
+        handle_packet(&daemon, &stem).await;
         for packet in nod_packets() {
             handle_packet(&daemon, &packet).await;
         }
 
-        let Response::Event(press) = read_response().await else {
+        let Response::Event(press @ Event::Press { .. }) = read_response().await else {
             panic!("expected a press event after the watch snapshot");
         };
-        assert_eq!(
-            Envelope::ok("event", press).line(),
-            r#"{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple","test":false}}"#
-        );
+        let Response::Event(repeat @ Event::Press { .. }) = read_response().await else {
+            panic!("expected a second press");
+        };
         let Response::Event(head @ Event::Gesture { peak_dps, .. }) = read_response().await else {
-            panic!("expected a head gesture after the stem press");
+            panic!("expected a head gesture after the stem presses");
         };
         assert!(peak_dps.is_finite() && peak_dps > 0.0);
-        assert_eq!(
-            Envelope::ok("event", head).line(),
-            format!(
-                r#"{{"schema":1,"ok":true,"kind":"event","data":{{"event":"gesture","gesture":"nod","action":"accept","peak_dps":{},"test":true,"test_session":"1"}}}}"#,
-                serde_json::to_string(&peak_dps).unwrap()
-            )
-        );
-        assert_eq!(daemon.snapshot().await.press_counts.right_triple, 1);
+        let data = |event| {
+            let json: serde_json::Value =
+                serde_json::from_str(&Envelope::ok("event", event).line()).unwrap();
+            assert_eq!(json["schema"], 1);
+            assert_eq!(json["kind"], "event");
+            json["data"].clone()
+        };
+        let press = data(press);
+        let head = data(head);
+        let repeat = data(repeat);
+        for event in [&press, &repeat] {
+            assert_eq!(event["event"], "press");
+            assert_eq!(event["side"], "right");
+            assert_eq!(event["kind"], "triple");
+            assert_eq!(event["test"], false);
+        }
+        assert_eq!(head["gesture"], "nod");
+        assert_eq!(head["action"], "accept");
+        assert_eq!(head["test"], true);
+        assert_eq!(head["test_session"], "1");
+        let mut previous_ts = 0.0;
+        for (seq, event) in (1..).zip([&press, &repeat, &head]) {
+            assert_eq!(event["run_id"], daemon.movement_run_id);
+            assert_eq!(event["seq"].as_u64(), Some(seq));
+            let ts = event["ts"].as_f64().unwrap();
+            assert!(ts >= previous_ts);
+            assert_eq!(event["monotonic_start"], press["monotonic_start"]);
+            previous_ts = ts;
+        }
+        assert_eq!(daemon.snapshot().await.press_counts.right_triple, 2);
 
         drop(responses);
         watch.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_daemon_starts_a_new_movement_sequence() {
+        use podctl::model::{PressKind, Side};
+
+        let mut run_ids = Vec::new();
+        for _ in 0..2 {
+            let daemon = Daemon::new();
+            let mut events = daemon.subscribe();
+            daemon.record_press(Side::Right, PressKind::Triple).await;
+            let Event::Press {
+                stamp: Some(stamp), ..
+            } = events.try_recv().unwrap()
+            else {
+                panic!("expected a stamped press");
+            };
+            assert_eq!(stamp.seq, 1);
+            assert_eq!(stamp.run_id.len(), 32);
+            assert!(stamp.run_id.bytes().all(|c| c.is_ascii_hexdigit()));
+            run_ids.push(stamp.run_id);
+        }
+        assert_ne!(run_ids[0], run_ids[1]);
     }
 
     #[test]

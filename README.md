@@ -405,10 +405,16 @@ arm_seconds = 20
 `podctl --json watch` emits schema-1 events like these:
 
 ```jsonl
-{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple","test":false}}
-{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":false}}
-{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":true,"test_session":"2"}}
+{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple","test":false,"run_id":"3ecd8cdb661e4f21bf6cfca9490432fa","seq":1,"ts":3.5,"monotonic_start":800.0}}
+{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":false,"run_id":"3ecd8cdb661e4f21bf6cfca9490432fa","seq":2,"ts":6.2,"monotonic_start":800.0}}
+{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":true,"test_session":"2","run_id":"3ecd8cdb661e4f21bf6cfca9490432fa","seq":3,"ts":9.1,"monotonic_start":800.0}}
 ```
+
+Both movement events share one increasing `seq` counter starting at 1.
+Each daemon start generates a random opaque `run_id`. The pair identifies
+the same event across deliveries. The authoritative production time is
+`ts`, in monotonic seconds since daemon start. Local consumers add
+`monotonic_start` to compare it to the host's monotonic clock.
 
 The daemon stamps `test` when it detects the gesture. A test detection
 also has an opaque `test_session` string, unique per lease for the life

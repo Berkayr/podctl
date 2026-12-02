@@ -483,6 +483,23 @@ an opaque string unique per head-motion lease for the life of the daemon.
 Each arm request replaces the shared head-motion lease. Older daemon
 events may lack these fields.
 .PP
+Movement events share one increasing
+.B data.seq
+counter starting at 1 and a random, opaque
+.B data.run_id
+for the daemon run. The pair identifies a single event across deliveries.
+.B data.ts
+is the authoritative production time in monotonic seconds since daemon
+start. Add
+.B data.monotonic_start
+to compare it with the host's monotonic clock.
+.PP
+.EX
+{"event":"press","side":"right","kind":"triple","test":false,
+ "run_id":"3ecd8cdb661e4f21bf6cfca9490432fa","seq":1,
+ "ts":3.5,"monotonic_start":800.0}
+.EE
+.PP
 Values are spelled the way the command line takes them
 .RB ( \(dqanc\(dq ", not " \(dqnoise_cancellation\(dq ),
 so a value read out of

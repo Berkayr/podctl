@@ -411,6 +411,19 @@ pub fn sanitize_display_name(raw: &str) -> String {
         .to_string()
 }
 
+/// Identity and production time shared by all deliveries of one movement event.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MovementStamp {
+    /// Opaque random identifier for this daemon run.
+    pub run_id: String,
+    /// Publication sequence shared by head gestures and stem presses, starting at 1.
+    pub seq: u64,
+    /// Monotonic seconds since daemon start.
+    pub ts: f64,
+    /// Daemon start in the host's CLOCK_MONOTONIC seconds.
+    pub monotonic_start: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -436,6 +449,9 @@ pub enum Event {
         /// Explicitly false for raw stem reports. Absent on older daemon events.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test: Option<bool>,
+        /// Absent on older daemon events.
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        stamp: Option<MovementStamp>,
     },
     SettingsChanged,
     /// A nod or a shake, with what it answers (accept or decline).
@@ -449,6 +465,9 @@ pub enum Event {
         /// Opaque identifier of the test lease, scoped to this daemon instance.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_session: Option<String>,
+        /// Absent on older daemon events.
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        stamp: Option<MovementStamp>,
     },
     /// A swing that looked like a gesture and was thrown away. Only
     /// sent while `gestures test` is running.

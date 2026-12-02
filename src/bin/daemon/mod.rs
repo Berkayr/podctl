@@ -10,6 +10,7 @@ mod scan;
 mod sensors;
 mod server;
 
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,10 +85,28 @@ pub struct Daemon {
     settings_echo: tokio::sync::watch::Sender<u64>,
     /// Head gestures and heart rate: who wants them, what they found.
     sensors: sensors::Sensors,
+    movement_run_id: String,
+    monotonic_start: f64,
+}
+
+fn monotonic_seconds() -> f64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // The host monotonic clock lets local clients recover the production time.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    assert_eq!(result, 0, "could not read CLOCK_MONOTONIC");
+    time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
 }
 
 impl Daemon {
     pub fn new() -> Self {
+        let monotonic_start = monotonic_seconds();
+        let mut random = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut random))
+            .expect("could not generate daemon run ID");
         let (tx, _rx) = broadcast::channel(EVENT_BUS_CAPACITY);
         Self {
             // Ear detection and the mic mode are ours to remember: the
@@ -107,6 +126,8 @@ impl Daemon {
             polled: tokio::sync::watch::Sender::new(false),
             settings_echo: tokio::sync::watch::Sender::new(0),
             sensors: sensors::Sensors::default(),
+            movement_run_id: format!("{:032x}", u128::from_be_bytes(random)),
+            monotonic_start,
         }
     }
 
@@ -308,10 +329,11 @@ impl Daemon {
             *count = count.saturating_add(1);
             Self::touch(&mut s);
         }
-        self.broadcast_event(Event::Press {
+        self.publish_movement(|stamp| Event::Press {
             side,
             kind,
             test: Some(false),
+            stamp: Some(stamp),
         });
     }
 

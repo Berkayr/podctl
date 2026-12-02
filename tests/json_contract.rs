@@ -81,6 +81,30 @@ fn legacy_movement_events_keep_their_origin_unknown() {
     }
 }
 
+#[test]
+fn movement_stamps_are_additive_in_schema_one() {
+    use podctl::json::Envelope;
+
+    for mut data in [
+        serde_json::json!({"event": "press", "side": "right", "kind": "triple", "test": false}),
+        serde_json::json!({
+            "event": "gesture", "gesture": "nod", "action": "accept", "peak_dps": 91.0,
+            "test": true, "test_session": "1",
+        }),
+    ] {
+        data["run_id"] = serde_json::json!("3ecd8cdb661e4f21bf6cfca9490432fa");
+        data["seq"] = serde_json::json!(42);
+        data["ts"] = serde_json::json!(3.5);
+        data["monotonic_start"] = serde_json::json!(800.0);
+        let event: Event = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&Envelope::ok("event", event).line())
+                .unwrap(),
+            serde_json::json!({"schema": 1, "ok": true, "kind": "event", "data": data}),
+        );
+    }
+}
+
 /// An error goes to stdout as an envelope (stderr stays empty) with the
 /// same message a person would see, and the hint with it.
 #[test]

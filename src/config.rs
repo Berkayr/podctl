@@ -19,6 +19,8 @@ pub struct Config {
     /// Hand the battery to BlueZ, so the desktop's own battery list
     /// shows the AirPods.
     pub battery_provider: bool,
+    /// Optional raw stem-gesture mask sent on each AAP connection.
+    pub raw_gestures: Option<u8>,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             ear_detection: true,
             mic: MicSelection::Auto,
             battery_provider: true,
+            raw_gestures: None,
         }
     }
 }
@@ -84,6 +87,11 @@ fn from_text(text: &str) -> Config {
             "battery_provider" => {
                 if let Some(on) = parse_bool(v) {
                     cfg.battery_provider = on;
+                }
+            }
+            "raw_gestures" => {
+                if let Ok(mask @ 0..=15) = v.parse() {
+                    cfg.raw_gestures = Some(mask);
                 }
             }
             _ => {}
@@ -149,6 +157,14 @@ fn parse_bool(s: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_gestures_accepts_only_the_four_known_bits() {
+        assert_eq!(from_text("").raw_gestures, None);
+        assert_eq!(from_text("raw_gestures = 0").raw_gestures, Some(0));
+        assert_eq!(from_text("raw_gestures = 15").raw_gestures, Some(15));
+        assert_eq!(from_text("raw_gestures = 16").raw_gestures, None);
+    }
+
     use super::{Config, from_text};
     use crate::model::MicSelection;
 

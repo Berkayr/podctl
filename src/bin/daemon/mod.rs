@@ -19,7 +19,8 @@ use tracing::{debug, info};
 
 use podctl::{
     Capabilities, ConvAwareness, DeviceState, Event, Mode, PressSide, Request, Response,
-    ipc::ErrorCode, model::PressAction,
+    ipc::ErrorCode,
+    model::{PressAction, PressKind, Side},
 };
 
 const EVENT_BUS_CAPACITY: usize = 64;
@@ -281,6 +282,26 @@ impl Daemon {
             s.auto_anc_level = Some(level);
         })
         .await
+    }
+
+    async fn record_press(&self, side: Side, kind: PressKind) {
+        {
+            let mut s = self.state.write().await;
+            let counts = &mut s.press_counts;
+            let count = match (side, kind) {
+                (Side::Left, PressKind::Single) => &mut counts.left_single,
+                (Side::Left, PressKind::Double) => &mut counts.left_double,
+                (Side::Left, PressKind::Triple) => &mut counts.left_triple,
+                (Side::Left, PressKind::Long) => &mut counts.left_long,
+                (Side::Right, PressKind::Single) => &mut counts.right_single,
+                (Side::Right, PressKind::Double) => &mut counts.right_double,
+                (Side::Right, PressKind::Triple) => &mut counts.right_triple,
+                (Side::Right, PressKind::Long) => &mut counts.right_long,
+            };
+            *count = count.saturating_add(1);
+            Self::touch(&mut s);
+        }
+        self.broadcast_event(Event::Press { side, kind });
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

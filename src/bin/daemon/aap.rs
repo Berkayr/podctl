@@ -137,11 +137,19 @@ fn run(
 
     // The buds only answer this while the link is fresh, and the answer
     // is the same every time, so ask once and keep it.
-    if podctl::config::load().ble && podctl::keys::load(&mac).is_none() {
+    let config = podctl::config::load();
+    if config.ble && podctl::keys::load(&mac).is_none() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         match stream.send(&aap::request_keys().encode()) {
             Ok(()) => info!(mac = %short_mac(&mac), "asked for the proximity keys"),
             Err(e) => warn!(error = %e, "proximity key request failed"),
+        }
+    }
+
+    if let Some(mask) = config.raw_gestures {
+        let frame = aap::write_setting(aap::setting::RAW_GESTURES, mask);
+        if let Err(e) = stream.send(&frame.encode()) {
+            warn!(error = %e, "AAP raw-gesture mask write failed");
         }
     }
 
@@ -261,6 +269,11 @@ async fn handle_frame(daemon: &Arc<Daemon>, frame: &Frame) {
         op::CONV_AWARENESS_LVL => apply_conv_level(daemon, &frame.payload).await,
         op::SETTINGS => apply_settings(daemon, &frame.payload).await,
         op::PROXIMITY_KEYS => store_keys(daemon, &frame.payload).await,
+        op::STEM_PRESS if frame.subop == 0 => {
+            if let Some((side, kind)) = aap::parse_press(&frame.payload) {
+                daemon.record_press(side, kind).await;
+            }
+        }
         op::METADATA => apply_device_info(daemon, &frame.payload).await,
         _ => debug!(
             opcode = format!("{:02x}", frame.opcode),
@@ -531,6 +544,24 @@ mod tests {
 
     const AF_UNIX: i32 = 1;
     const SOCK_STREAM: i32 = 1;
+
+    #[tokio::test]
+    async fn stem_frame_reaches_watch_and_increments_status_count() {
+        use podctl::model::{PressKind, Side};
+
+        let daemon = Arc::new(Daemon::new());
+        let mut events = daemon.subscribe();
+        let packet = [0x04, 0x00, 0x04, 0x00, 0x19, 0x00, 0x07, 0x02];
+        handle_frame(&daemon, &Frame::parse(&packet).unwrap()).await;
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::Press {
+                side: Side::Right,
+                kind: PressKind::Triple
+            }
+        );
+        assert_eq!(daemon.snapshot().await.press_counts.right_triple, 1);
+    }
 
     fn connected_pair() -> (i32, i32) {
         let mut fds = [0i32; 2];

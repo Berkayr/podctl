@@ -3,6 +3,19 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Head gestures** (`podctl gestures`): a nod or a shake answers a call
+  or a notification, by running a command from `gestures.toml`. The
+  motion stream is on only while armed (`arm`, `test`).
+- **Heart rate** (`podctl heart [--watch]`, and in `podctl status`) on the
+  AirPods Pro 3, streamed only while asked for.
+
+### Changed
+- The AAP socket asks the kernel for a 2582-byte receive MTU, which the
+  buds need before they show their sensors (`rx_mtu = 0` to leave it).
+
 ## [0.5.1] - 2026-11-28
 
 ### Changed

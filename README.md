@@ -138,6 +138,12 @@ later by re-running `podctl install` (idempotent).
 | Volume on the stem | — | — | — | — | W | — | ✓ | — | — |
 | Microphone Selection | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | — | — |
 | Rename | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Head gestures | — | — | — | ✓ | — | — | ✓ | — | — |
+| Heart rate | — | — | — | — | — | — | 3 | — | — |
+
+Head gestures are the AirPods 4 ANC, the Pro 2 and the Pro 3 (the AirPods 4 without ANC is
+treated the same, though the column above lists the ANC one); heart rate is the Pro 3
+only. Neither has been confirmed on a Pro 3 yet, see "Head gestures and heart rate" below.
 
 Source of truth for this matrix is the `MODELS` table in `src/caps.rs`:
 product codes, Apple's A-numbers, the drawing in the bubble and the row
@@ -227,6 +233,8 @@ podctl --json <cmd>           machine-readable response (every command)
 | `podctl meter [--plain\|--json] [--interval N]` | live RMS / peak dBFS of audio going to the buds (software meter, not SPL) |
 | `podctl bar [--format waybar\|i3blocks\|polybar\|plain]` | a line per change for status bars (see below) |
 | `podctl ble [on\|off]` | listen for the case over Bluetooth LE (see below) |
+| `podctl gestures [on\|off\|status\|arm [s]\|test [s]]` | answer with a nod or a shake (see below) |
+| `podctl heart [--watch]` | heart rate, AirPods Pro 3 only (see below) |
 | `podctl completion <bash\|zsh\|fish>` | emit completion script |
 | `podctl debug [--no-redact]` | diagnostic report (DSGVO-redacted by default) |
 | `podctl tray <start\|stop\|status\|restart>` | status-bar icon (podctl-tray) |
@@ -364,6 +372,45 @@ seconds; nothing needs restarting.
 
 Without the key file there is no scanning either: delete it and the
 daemon asks for a new one on the next connect, unless `ble = false`.
+
+## Head gestures and heart rate
+
+Both come from sensors in the buds that only talk while asked, and both
+cost battery, so podctl asks only while somebody is waiting for the
+answer: the daemon holds a *lease* (`arm`, or `heart`) and switches the
+stream off when it runs out or the link drops. Both need `podctld`.
+
+```
+podctl gestures arm 20     # listen for 20 s; one nod or shake ends it
+podctl gestures test       # show every detection live, run nothing
+podctl heart --watch       # beats per minute, until Ctrl-C
+```
+
+A nod is *accept* and a shake is *decline*. What they do is up to you,
+in `~/.config/podctl/gestures.toml`:
+
+```toml
+enabled = true                    # notifications may arm it by themselves
+nod = "playerctl play-pause"      # runs with PODCTL_GESTURE=nod PODCTL_ACTION=accept
+shake = "makoctl dismiss"         # ... PODCTL_GESTURE=shake PODCTL_ACTION=decline
+arm_seconds = 20
+# tuning, when a gesture is missed or fires while walking:
+# min_peak_dps = 60  walk_rms_g = 0.35  interval_ms = 20  rx_mtu = 2582
+```
+
+`podctl watch` prints each gesture (`{"event":"gesture","gesture":"nod",...}`),
+and `podctl status` shows the last heart rate. The detector is plain
+signal processing on the gyroscope (turn rate about gravity for a shake,
+along a tracked horizontal axis for a nod; at least four alternating
+swings, rejected while the accelerometer says you are walking) and is
+tested on synthetic traces. The numeric scales are measured on AirPods 3
+and assumed for the Pro 3, so `gestures test` is the way to tune it.
+
+Honest limits: a side-to-side tilt of the head can read as a nod; heart
+rate and gestures cannot run at the same time; the sensor channel needs a
+larger receive MTU than the default, so the daemon asks the kernel for
+2582 bytes on the AAP socket (`rx_mtu = 0` in `gestures.toml` turns that
+off). The protocol side is described in `NOTICE.md`.
 
 ## Limitations (not Linux-fixable)
 

@@ -10,6 +10,19 @@ against [LibrePods](https://github.com/kavishdevar/librepods) (GPL-3.0).
 No GPL code is included in this crate — only the protocol facts (opcode
 numbers, frame layouts), which are not copyrightable.
 
+The sensor streams (head motion, heart rate) use protocol facts, not
+code, from two permissively licensed projects. Findings of
+[Mousepods](https://github.com/starman-tech/Mousepods) by Matteo Gaudioso
+(code Apache-2.0, findings CC BY 4.0): the RTBuddy opcode `0x17`, the
+`SensorDataWX` setting message, the start order of the motion services
+and the layout of the motion block. Findings of
+[linux-client-for-airpods-pro](https://github.com/ozankenangungor/linux-client-for-airpods-pro)
+(MIT): the frame sequence that starts the Pro 3's heart-rate stream and
+the layout of its reports. Mousepods verified the motion path on the
+AirPods 3 (not the Pro 3); the heart-rate sequence was tested by its
+author on a Pro 3. podctl's own code is written from those descriptions,
+with its own detector and tests.
+
 ## Bundled assets
 
 - `Noto Sans` font (UI text in `podctl-popup`) — © Google Inc.,

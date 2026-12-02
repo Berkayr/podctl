@@ -23,7 +23,7 @@ pub mod xdg;
 pub use caps::{Capabilities, Model};
 pub use ipc::{OkPayload, PressSide, Request, Response, WatchRole, socket_path};
 pub use model::{
-    AudioState, Battery, BtState, ConvAwareness, DeviceInfo, DeviceState, EarStatus, Event, InEar,
-    MicSelection, Mode, PairedDevice, PodSettings, PressAction, PressCounts, PressKind, Profile,
-    Side, SpatialAudio,
+    AudioState, Battery, BtState, ConvAwareness, DeviceInfo, DeviceState, EarStatus, Event,
+    GesturesState, HeartRate, InEar, MicSelection, Mode, PairedDevice, PodSettings, PressAction,
+    PressCounts, PressKind, Profile, Side, SpatialAudio,
 };

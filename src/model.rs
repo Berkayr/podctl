@@ -364,7 +364,30 @@ pub struct DeviceState {
     /// cannot say how old the levels are.
     #[serde(default)]
     pub battery_at: Option<i64>,
+    /// The last heart rate the buds sent, while someone asked for it.
+    #[serde(default)]
+    pub heart_rate: Option<HeartRate>,
+    #[serde(default)]
+    pub gestures: GesturesState,
     pub updated_at: i64,
+}
+
+/// Beats per minute and when they arrived (Unix seconds).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeartRate {
+    pub bpm: u8,
+    pub at: i64,
+}
+
+/// Where the head gestures stand. `armed` is the motion stream being
+/// on: the buds only send it while someone is listening for an answer.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GesturesState {
+    /// The settings file lets notifications arm them by themselves.
+    pub enabled: bool,
+    pub armed: bool,
+    /// Armed by `gestures test`: detections are shown, not acted on.
+    pub test: bool,
 }
 
 /// Device names come from the device, over the air, and end up in a
@@ -412,6 +435,37 @@ pub enum Event {
         kind: PressKind,
     },
     SettingsChanged,
+    /// A nod or a shake, with what it answers (accept or decline).
+    Gesture {
+        gesture: crate::gestures::Gesture,
+        action: String,
+        peak_dps: f32,
+    },
+    /// A swing that looked like a gesture and was thrown away. Only
+    /// sent while `gestures test` is running.
+    GestureRejected {
+        reason: crate::gestures::Reason,
+    },
+    GesturesArmed {
+        armed: bool,
+        test: bool,
+    },
+    HeartRate {
+        bpm: u8,
+    },
+    /// What the motion stream carried in the last second, while
+    /// `gestures test` runs: enough to see it is alive and to pick a
+    /// threshold from.
+    MotionStats {
+        samples: u32,
+        peak_dps: f32,
+        accel_rms_g: f32,
+    },
+    /// A sensor stream that could not be started or has stopped.
+    SensorError {
+        sensor: String,
+        message: String,
+    },
     /// Ask any running popup to show itself (e.g. `podctl popup`).
     ShowPopup,
 }

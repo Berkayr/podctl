@@ -98,6 +98,16 @@ fn render_full(s: &DeviceState, bars: bool) -> String {
     }
     let presses = press_line(s);
     b.row("presses", &presses);
+    if let Some(h) = &s.heart_rate {
+        let ago = age(now_secs().saturating_sub(h.at));
+        b.row("heart", &format!("{} bpm · {ago} ago", h.bpm));
+    }
+    let gestures = match (s.gestures.armed, s.gestures.enabled) {
+        (true, _) => "listening for a nod or a shake",
+        (false, true) => "on · listens when a notification asks",
+        (false, false) => "",
+    };
+    b.row("gestures", gestures);
     b.out
 }
 
@@ -431,6 +441,30 @@ pub fn print_event(e: &Event) {
             println!("press         {s} {k}");
         }
         Event::SettingsChanged => println!("settings      changed (re-run 'podctl status')"),
+        Event::Gesture {
+            gesture, action, ..
+        } => println!(
+            "gesture       {gesture:?}  ({action})",
+            gesture = gesture.as_str()
+        ),
+        Event::GestureRejected { reason } => println!("gesture       ignored: {}", reason.as_str()),
+        Event::GesturesArmed { armed, test } => println!(
+            "gestures      {}",
+            match (armed, test) {
+                (true, true) => "listening (test)",
+                (true, false) => "listening",
+                (false, _) => "not listening",
+            }
+        ),
+        Event::MotionStats {
+            samples,
+            peak_dps,
+            accel_rms_g,
+        } => println!(
+            "motion        {samples} samples · peak {peak_dps:.0} °/s · accel {accel_rms_g:.2} g"
+        ),
+        Event::HeartRate { bpm } => println!("heart         {bpm} bpm"),
+        Event::SensorError { sensor, message } => println!("{sensor:<13} {message}"),
         Event::ShowPopup => {}
     }
 }

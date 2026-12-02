@@ -69,6 +69,11 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move { d.battery_loop().await });
     }
 
+    {
+        let d = Arc::clone(&daemon);
+        tokio::spawn(async move { d.sensor_loop().await });
+    }
+
     let serve = {
         let d = Arc::clone(&daemon);
         tokio::spawn(async move { d.serve().await })
@@ -90,6 +95,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Asked for politely, so the duck does not outlive us.
+    daemon.stop_sensors().await;
     daemon.undo_duck().await;
     let _ = std::fs::remove_file(podctl::socket_path());
     info!("podctld stopped");

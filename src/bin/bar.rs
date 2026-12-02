@@ -244,8 +244,16 @@ fn apply(state: &mut DeviceState, ev: Event) {
         // the full state only arrives on attach, on a lost event and on
         // a resync, none of which a bud coming out triggers.
         Event::InEar(in_ear) => state.in_ear = in_ear,
-        Event::CaseLid { .. } | Event::Press { .. } | Event::SettingsChanged | Event::ShowPopup => {
-        }
+        Event::CaseLid { .. }
+        | Event::Press { .. }
+        | Event::SettingsChanged
+        | Event::Gesture { .. }
+        | Event::GestureRejected { .. }
+        | Event::GesturesArmed { .. }
+        | Event::HeartRate { .. }
+        | Event::MotionStats { .. }
+        | Event::SensorError { .. }
+        | Event::ShowPopup => {}
     }
 }
 

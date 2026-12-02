@@ -124,6 +124,19 @@ pub enum Request {
         level: u8,
     },
 
+    /// Listen for head gestures for `seconds`: the buds send motion
+    /// only that long. `test` shows what is found and acts on nothing.
+    GesturesArm {
+        seconds: u32,
+        #[serde(default)]
+        test: bool,
+    },
+    GesturesDisarm,
+    /// Heart rate for `seconds`, renewed by asking again; 0 stops it.
+    HeartRate {
+        seconds: u32,
+    },
+
     DebugEmitCaseLid {
         open: bool,
     },

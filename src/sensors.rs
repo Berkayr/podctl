@@ -300,8 +300,9 @@ pub fn heart_rate_in(frame: &[u8]) -> Option<HeartReport> {
         })
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
+/// Frames as the buds send them, for tests here and in the daemon.
+#[doc(hidden)]
+pub mod fixtures {
     use super::*;
 
     fn pb_len(tag: u8, payload: &[u8]) -> Vec<u8> {

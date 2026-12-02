@@ -154,6 +154,12 @@ async fn apply_event(state: &SharedState, event: Event) {
         | Event::CaseLid { .. }
         | Event::Press { .. }
         | Event::SettingsChanged
+        | Event::Gesture { .. }
+        | Event::GestureRejected { .. }
+        | Event::GesturesArmed { .. }
+        | Event::MotionStats { .. }
+        | Event::HeartRate { .. }
+        | Event::SensorError { .. }
         | Event::ShowPopup => {}
     }
 }

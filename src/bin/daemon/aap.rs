@@ -148,7 +148,7 @@ fn run(
     // Hand the stream to the daemon so CLI-driven setters can write to it.
     rt.block_on(daemon.set_aap_stream(Some(stream.clone())));
 
-    let mut buf = [0u8; 2048];
+    let mut buf = [0u8; 4096];
     let mut frame_count: u64 = 0;
     loop {
         let n_res = unsafe {
@@ -190,6 +190,14 @@ fn run(
                     warn!(frame_count, "AirPods ended the AAP session — reopening");
                     break;
                 }
+                let found = daemon.sensor_frame(&buf[..n]);
+                if !found.is_empty() {
+                    rt.block_on(async {
+                        for o in found {
+                            daemon.apply_sensor(o).await;
+                        }
+                    });
+                }
                 if let Some(frame) = Frame::parse(&buf[..n]) {
                     rt.block_on(handle_frame(&daemon, &frame));
                 }
@@ -217,6 +225,8 @@ fn run(
 const CONNECT_BACKOFF_MS: &[u64] = &[0, 300, 700, 1200, 2000];
 
 fn connect_with_retry(mac: &str, cancelled: &AtomicBool) -> Option<L2capStream> {
+    // Asked for so the buds show their sensors; see `l2cap::connect_with`.
+    let rx_mtu = Some(podctl::gestures::load().rx_mtu).filter(|m| *m > 0);
     let mut last: Option<std::io::Error> = None;
     for (attempt, wait) in CONNECT_BACKOFF_MS.iter().enumerate() {
         if cancelled.load(Ordering::SeqCst) {
@@ -229,7 +239,7 @@ fn connect_with_retry(mac: &str, cancelled: &AtomicBool) -> Option<L2capStream> 
             }
         }
         let cancel = || cancelled.load(Ordering::SeqCst);
-        match L2capStream::connect(mac, aap::AAP_PSM, CONNECT_TIMEOUT, &cancel) {
+        match L2capStream::connect_with(mac, aap::AAP_PSM, CONNECT_TIMEOUT, &cancel, rx_mtu) {
             Ok(s) => {
                 if attempt > 0 {
                     info!(attempt = attempt + 1, "L2CAP connected after retry");

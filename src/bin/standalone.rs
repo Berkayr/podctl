@@ -51,6 +51,10 @@ pub fn dispatch(req: &Request) -> Response {
              install it with 'podctl install'.",
         ),
 
+        Request::GesturesArm { .. } | Request::GesturesDisarm | Request::HeartRate { .. } => {
+            Response::err("the sensors need the daemon — install it with 'podctl install'.")
+        }
+
         Request::Watch { .. } => {
             Response::err("watch needs the daemon — install it with 'podctl install'.")
         }

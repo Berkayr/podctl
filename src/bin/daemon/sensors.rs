@@ -1,0 +1,728 @@
+//! Head gestures and heart rate. The buds only send motion or a pulse
+//! while they are asked to, and both cost battery, so the streams run
+//! just as long as somebody holds a lease on them: `gestures arm` for
+//! the motion, `heart` for the pulse. A lease that is not renewed runs
+//! out, so a client that dies leaves nothing switched on.
+//!
+//! Frames are read on the AAP thread (`Sensors::on_raw`, no waiting
+//! there); switching streams on and off is the loop's work.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, warn};
+
+use podctl::gestures::{self, Clock, Detection, Detector, Gesture, Reason, Sample, Verdict};
+use podctl::ipc::ErrorCode;
+use podctl::sensors::{self as wire, Scales, hr, service};
+use podctl::{Event, HeartRate, Response};
+
+use super::Daemon;
+
+const TICK: Duration = Duration::from_millis(250);
+/// How long a control frame gets to be acknowledged.
+const ACK_WAIT: Duration = Duration::from_secs(3);
+const STOP_ACK_WAIT: Duration = Duration::from_secs(2);
+const MAX_GESTURE_SECS: u32 = 300;
+const MAX_HEART_SECS: u32 = 120;
+/// No motion for this long on a stream that was started: the buds drop
+/// their streams when the primary bud changes, so ask again.
+const MOTION_SILENCE: Duration = Duration::from_secs(4);
+/// The first motion service is started at a slow rate before the second
+/// one, as the observed sequence does.
+const ACTIVITY_START_US: u32 = 40_000;
+const STATS_EVERY: Duration = Duration::from_secs(1);
+/// A command run for a gesture is cut off after this long.
+const COMMAND_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Default)]
+struct Acks {
+    stop_head: u32,
+    connect4: u32,
+    heart: u32,
+}
+
+struct Inner {
+    gestures_until: Option<Instant>,
+    test: bool,
+    heart_until: Option<Instant>,
+    head_on: bool,
+    heart_on: bool,
+    seq: u8,
+    detector: Detector,
+    clock: Clock,
+    scales: Scales,
+    interval_us: u32,
+    head_started: Instant,
+    last_motion: Option<Instant>,
+    acks: Acks,
+    announced: (bool, bool),
+    stats: Stats,
+    stats_at: Instant,
+    warned_busy: bool,
+}
+
+#[derive(Default)]
+struct Stats {
+    samples: u32,
+    peak_dps: f32,
+    accel_sq: f32,
+}
+
+pub struct Sensors {
+    inner: Mutex<Inner>,
+}
+
+impl Default for Sensors {
+    fn default() -> Self {
+        let s = gestures::Settings::default();
+        Self {
+            inner: Mutex::new(Inner {
+                gestures_until: None,
+                test: false,
+                heart_until: None,
+                head_on: false,
+                heart_on: false,
+                seq: 0,
+                detector: Detector::new(s.thresholds),
+                clock: Clock::new(0.02),
+                scales: s.scales,
+                interval_us: s.interval_ms * 1000,
+                head_started: Instant::now(),
+                last_motion: None,
+                acks: Acks::default(),
+                announced: (false, false),
+                stats: Stats::default(),
+                stats_at: Instant::now(),
+                warned_busy: false,
+            }),
+        }
+    }
+}
+
+/// What the AAP thread found in a frame.
+pub enum Outcome {
+    Heart(u8),
+    Gesture { detection: Detection, test: bool },
+    Rejected(Reason),
+}
+
+impl Sensors {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// The streams are gone with the link; they start again when it
+    /// does, if somebody still wants them.
+    pub fn link_down(&self) {
+        let mut i = self.lock();
+        i.head_on = false;
+        i.heart_on = false;
+        i.last_motion = None;
+    }
+
+    /// Look at one frame off the AAP socket. Cheap for everything that
+    /// is not a sensor frame.
+    pub fn on_raw(&self, buf: &[u8]) -> Vec<Outcome> {
+        if buf == hr::CONNECT4_ACK {
+            self.lock().acks.connect4 += 1;
+            return Vec::new();
+        }
+        if buf.get(4) != Some(&wire::OP_RTBUDDY) {
+            return Vec::new();
+        }
+        let mut i = self.lock();
+        if let Some(svc) = wire::ack_service(buf) {
+            match svc {
+                service::ACTIVITY => i.acks.stop_head += 1,
+                service::HEART_RATE => i.acks.heart += 1,
+                _ => {}
+            }
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let mut out = Vec::new();
+        if i.heart_until.is_some_and(|u| now < u)
+            && let Some(r) = wire::heart_rate_in(buf)
+            // Zero is the sensor still looking for a pulse.
+            && (1..=240).contains(&r.bpm)
+        {
+            out.push(Outcome::Heart(r.bpm));
+        }
+        if i.head_on && i.gestures_until.is_some_and(|u| now < u) {
+            let scales = i.scales;
+            for m in wire::motion_in(buf, scales) {
+                i.last_motion = Some(now);
+                let t = i.clock.advance(m.timestamp_ns);
+                i.stats.samples += 1;
+                let mag = m.gyro_dps.iter().map(|v| v * v).sum::<f32>().sqrt();
+                i.stats.peak_dps = i.stats.peak_dps.max(mag);
+                i.stats.accel_sq += m.accel_g.iter().map(|v| v * v).sum::<f32>();
+                let sample = Sample {
+                    t,
+                    gyro_dps: m.gyro_dps,
+                    accel_g: m.accel_g,
+                    gravity_g: m.gravity_g,
+                };
+                let test = i.test;
+                match i.detector.feed(&sample) {
+                    Some(Verdict::Gesture(detection)) => {
+                        out.push(Outcome::Gesture { detection, test });
+                        if !test {
+                            // One answer is all a call wants.
+                            i.gestures_until = None;
+                            break;
+                        }
+                    }
+                    Some(Verdict::Rejected(why)) if test => out.push(Outcome::Rejected(why)),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn next_seq(&self) -> u8 {
+        let mut i = self.lock();
+        i.seq = (i.seq % 127) + 1;
+        i.seq
+    }
+
+    fn acks(&self) -> Acks {
+        self.lock().acks
+    }
+}
+
+impl Daemon {
+    /// Called on the AAP thread with every frame; cheap unless it is a
+    /// sensor frame.
+    pub fn sensor_frame(&self, buf: &[u8]) -> Vec<Outcome> {
+        self.sensors.on_raw(buf)
+    }
+
+    /// Refuse a sensor request the connected AirPods cannot serve.
+    async fn sensor_ready(&self, heart: bool) -> Result<(), Response> {
+        let s = self.state.read().await;
+        if !s.connected || !s.aap_linked {
+            return Err(Response::err("the AirPods are not connected."));
+        }
+        let model = s.capabilities.model;
+        let (ok, what) = if heart {
+            (
+                wire::heart_rate_model(model),
+                "heart rate is only in the AirPods Pro 3",
+            )
+        } else {
+            (
+                wire::head_motion_model(model),
+                "head gestures need the AirPods Pro or the AirPods 4",
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(Response::err_code(
+                ErrorCode::Unsupported,
+                format!("{what} (these are: {}).", model.label()),
+            ))
+        }
+    }
+
+    pub async fn gestures_arm(&self, seconds: u32, test: bool) -> Response {
+        if let Err(r) = self.sensor_ready(false).await {
+            return r;
+        }
+        let settings = gestures::load();
+        let secs = seconds.clamp(1, MAX_GESTURE_SECS);
+        {
+            let mut i = self.sensors.lock();
+            i.gestures_until = Some(Instant::now() + Duration::from_secs(u64::from(secs)));
+            i.test = test;
+            i.detector = Detector::new(settings.thresholds);
+            i.clock = Clock::new(f64::from(settings.interval_ms) / 1000.0);
+            i.scales = settings.scales;
+            if !i.head_on {
+                i.interval_us = settings.interval_ms * 1000;
+            }
+        }
+        info!(seconds = secs, test, "head gestures armed");
+        self.sensor_tick().await;
+        Response::ok_done()
+    }
+
+    pub async fn gestures_disarm(&self) -> Response {
+        self.sensors.lock().gestures_until = None;
+        self.sensor_tick().await;
+        Response::ok_done()
+    }
+
+    pub async fn heart_rate_lease(&self, seconds: u32) -> Response {
+        if seconds == 0 {
+            self.sensors.lock().heart_until = None;
+            return Response::ok_done();
+        }
+        if let Err(r) = self.sensor_ready(true).await {
+            return r;
+        }
+        let secs = seconds.min(MAX_HEART_SECS);
+        self.sensors.lock().heart_until =
+            Some(Instant::now() + Duration::from_secs(u64::from(secs)));
+        Response::ok_done()
+    }
+
+    /// Switches the streams to match who wants them. Runs for the life
+    /// of the daemon.
+    pub async fn sensor_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(TICK).await;
+            self.sensor_tick().await;
+        }
+    }
+
+    async fn sensor_tick(&self) {
+        let (linked, supported_head, supported_heart) = {
+            let s = self.state.read().await;
+            let m = s.capabilities.model;
+            (
+                s.connected && s.aap_linked,
+                wire::head_motion_model(m),
+                wire::heart_rate_model(m),
+            )
+        };
+        let now = Instant::now();
+        let snap = {
+            let mut i = self.sensors.lock();
+            if i.gestures_until.is_some_and(|u| now >= u) {
+                i.gestures_until = None;
+            }
+            if i.heart_until.is_some_and(|u| now >= u) {
+                i.heart_until = None;
+            }
+            if !linked {
+                i.head_on = false;
+                i.heart_on = false;
+            }
+            let head_want = linked && supported_head && i.gestures_until.is_some();
+            let heart_want = linked && supported_heart && i.heart_until.is_some() && !head_want;
+            if i.heart_until.is_some() && head_want && !i.warned_busy {
+                i.warned_busy = true;
+                info!("heart rate waits while the gestures are armed");
+            }
+            if !head_want {
+                i.warned_busy = false;
+            }
+            let silent = i.head_on
+                && now.duration_since(i.last_motion.unwrap_or(i.head_started)) > MOTION_SILENCE;
+            let armed = (
+                i.gestures_until.is_some(),
+                i.test && i.gestures_until.is_some(),
+            );
+            let stats = (i.test && head_want && now.duration_since(i.stats_at) >= STATS_EVERY)
+                .then(|| {
+                    i.stats_at = now;
+                    std::mem::take(&mut i.stats)
+                });
+            (
+                head_want,
+                heart_want,
+                i.head_on,
+                i.heart_on,
+                i.interval_us,
+                silent,
+                armed,
+                i.announced,
+                stats,
+            )
+        };
+        let (
+            head_want,
+            heart_want,
+            head_on,
+            heart_on,
+            interval_us,
+            silent,
+            armed,
+            announced,
+            stats,
+        ) = snap;
+
+        if armed != announced {
+            self.sensors.lock().announced = armed;
+            {
+                let mut s = self.state.write().await;
+                s.gestures.armed = armed.0;
+                s.gestures.test = armed.1;
+                Self::touch(&mut s);
+            }
+            self.broadcast_event(Event::GesturesArmed {
+                armed: armed.0,
+                test: armed.1,
+            });
+        }
+        if let Some(st) = stats {
+            self.broadcast_event(Event::MotionStats {
+                samples: st.samples,
+                peak_dps: st.peak_dps,
+                accel_rms_g: if st.samples > 0 {
+                    (st.accel_sq / st.samples as f32).sqrt()
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        if heart_on && !heart_want {
+            self.stop_heart().await;
+        }
+        if head_on && !head_want {
+            self.stop_head().await;
+        }
+        if head_want
+            && (!head_on || silent)
+            && let Err(e) = self.start_head(interval_us).await
+        {
+            self.sensor_failed("gestures", &e);
+            self.sensors.lock().gestures_until = None;
+        }
+        if heart_want
+            && !heart_on
+            && let Err(e) = self.start_heart().await
+        {
+            self.sensor_failed("heart", &e);
+            self.sensors.lock().heart_until = None;
+        }
+    }
+
+    fn sensor_failed(&self, sensor: &str, message: &str) {
+        warn!(sensor, message, "sensor stream failed");
+        self.broadcast_event(Event::SensorError {
+            sensor: sensor.into(),
+            message: message.into(),
+        });
+    }
+
+    async fn start_head(&self, interval_us: u32) -> Result<(), String> {
+        let first = wire::service_setting(
+            self.sensors.next_seq(),
+            service::ACTIVITY,
+            ACTIVITY_START_US,
+        );
+        self.aap_send(&first).await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let second =
+            wire::service_setting(self.sensors.next_seq(), service::DEVMOTION6, interval_us);
+        self.aap_send(&second).await?;
+        let off = wire::service_setting(self.sensors.next_seq(), service::ACTIVITY, 0);
+        self.aap_send(&off).await?;
+        let mut i = self.sensors.lock();
+        i.head_on = true;
+        i.head_started = Instant::now();
+        i.last_motion = None;
+        info!(interval_us, "motion stream asked for");
+        Ok(())
+    }
+
+    async fn stop_head(&self) {
+        self.sensors.lock().head_on = false;
+        for svc in [service::DEVMOTION6, service::ACTIVITY] {
+            let frame = wire::service_setting(self.sensors.next_seq(), svc, 0);
+            if let Err(e) = self.aap_send(&frame).await {
+                debug!(error = %e, "motion stream stop not sent");
+            }
+        }
+        info!("motion stream stopped");
+    }
+
+    async fn wait_ack(&self, what: &str, within: Duration, got: impl Fn(Acks) -> bool) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            if got(self.sensors.acks()) {
+                return true;
+            }
+            if Instant::now() >= end {
+                debug!(what, "no acknowledgement");
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The observed order: stop the head stream, open the control
+    /// channels, switch the pulse on, wait for each acknowledgement.
+    async fn start_heart(&self) -> Result<(), String> {
+        let base = self.sensors.acks();
+        let mut sent_on = false;
+        let mut sent_start = false;
+        let result: Result<(), String> = async {
+            self.aap_send(hr::STOP_HEAD).await?;
+            if !self
+                .wait_ack("stop head", ACK_WAIT, |a| a.stop_head > base.stop_head)
+                .await
+            {
+                return Err("the buds did not acknowledge the first step".into());
+            }
+            self.aap_send(hr::CONNECT0).await?;
+            self.aap_send(hr::CAPS0).await?;
+            self.aap_send(hr::CONNECT4).await?;
+            if !self
+                .wait_ack("connect", ACK_WAIT, |a| a.connect4 > base.connect4)
+                .await
+            {
+                return Err("the buds did not open the control channel".into());
+            }
+            self.aap_send(hr::CAPS4).await?;
+            self.aap_send(hr::HR_ON).await?;
+            sent_on = true;
+            self.aap_send(hr::START).await?;
+            sent_start = true;
+            if !self
+                .wait_ack("start", ACK_WAIT, |a| a.heart > base.heart)
+                .await
+            {
+                return Err("the buds did not start the heart-rate stream".into());
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.sensors.lock().heart_on = true;
+                info!("heart-rate stream started");
+                Ok(())
+            }
+            Err(e) => {
+                if sent_start {
+                    let _ = self.aap_send(hr::STOP).await;
+                }
+                if sent_on {
+                    let _ = self.aap_send(hr::HR_OFF).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn stop_heart(&self) {
+        self.sensors.lock().heart_on = false;
+        let base = self.sensors.acks();
+        if self.aap_send(hr::STOP).await.is_ok() {
+            self.wait_ack("stop", STOP_ACK_WAIT, |a| a.heart > base.heart)
+                .await;
+        }
+        let _ = self.aap_send(hr::HR_OFF).await;
+        info!("heart-rate stream stopped");
+    }
+
+    /// On the way out: leave nothing running on the buds.
+    pub async fn stop_sensors(&self) {
+        let (head, heart) = {
+            let mut i = self.sensors.lock();
+            i.gestures_until = None;
+            i.heart_until = None;
+            (i.head_on, i.heart_on)
+        };
+        if head {
+            self.stop_head().await;
+        }
+        if heart {
+            self.stop_heart().await;
+        }
+    }
+
+    /// What the AAP thread found, applied.
+    pub async fn apply_sensor(&self, out: Outcome) {
+        match out {
+            Outcome::Heart(bpm) => {
+                {
+                    let mut s = self.state.write().await;
+                    s.heart_rate = Some(HeartRate {
+                        bpm,
+                        at: super::link::now_secs(),
+                    });
+                    Self::touch(&mut s);
+                }
+                self.broadcast_event(Event::HeartRate { bpm });
+            }
+            Outcome::Gesture { detection, test } => {
+                let g = detection.gesture;
+                info!(
+                    gesture = g.as_str(),
+                    peak = detection.peak_dps,
+                    test,
+                    "gesture"
+                );
+                self.broadcast_event(Event::Gesture {
+                    gesture: g,
+                    action: g.action().to_string(),
+                    peak_dps: detection.peak_dps,
+                });
+                // A test shows what is found and does nothing about it.
+                if !test {
+                    let cmd = gestures::load().command(g).to_string();
+                    if !cmd.is_empty() {
+                        run_command(g, cmd);
+                    }
+                }
+            }
+            Outcome::Rejected(reason) => {
+                self.broadcast_event(Event::GestureRejected { reason });
+            }
+        }
+    }
+}
+
+fn run_command(g: Gesture, cmd: String) {
+    tokio::spawn(async move {
+        let child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("PODCTL_GESTURE", g.as_str())
+            .env("PODCTL_ACTION", g.action())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "gesture command did not start");
+                return;
+            }
+        };
+        match tokio::time::timeout(COMMAND_LIMIT, child.wait()).await {
+            Ok(Ok(status)) if !status.success() => {
+                warn!(%status, gesture = g.as_str(), "gesture command failed");
+            }
+            Ok(_) => {}
+            Err(_) => {
+                warn!(
+                    gesture = g.as_str(),
+                    "gesture command ran too long — killed"
+                );
+                let _ = child.kill().await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use podctl::sensors::fixtures;
+
+    fn motion_frame(gyro: [i16; 3], ts: u64) -> Vec<u8> {
+        let mut b = fixtures::block(gyro, [0; 3], [0, 0, -1000]);
+        b[1..9].copy_from_slice(&ts.to_le_bytes());
+        fixtures::report_frame(&[(service::DEVMOTION6, b)])
+    }
+
+    fn armed(test: bool) -> Sensors {
+        let s = Sensors::default();
+        {
+            let mut i = s.lock();
+            i.head_on = true;
+            i.test = test;
+            i.gestures_until = Some(Instant::now() + Duration::from_secs(60));
+        }
+        s
+    }
+
+    /// Feed a 2 Hz nod at 50 Hz into the frame reader.
+    fn nod_through(s: &Sensors) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        for n in 0..250u64 {
+            let rate = if (50..170).contains(&n) {
+                // Gravity is on the third axis, so the first one is
+                // horizontal.
+                (1400.0 * (2.0 * std::f32::consts::PI * 2.0 * n as f32 / 50.0).sin()) as i16
+            } else {
+                0
+            };
+            out.extend(s.on_raw(&motion_frame([rate, 0, 0], 1_000_000_000 + n * 20_000_000)));
+        }
+        out
+    }
+
+    #[test]
+    fn a_nod_in_frames_is_found_and_disarms() {
+        let s = armed(false);
+        let out = nod_through(&s);
+        let found: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Gesture { detection, test } => Some((detection.gesture, *test)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, vec![(Gesture::Nod, false)]);
+        assert!(s.lock().gestures_until.is_none(), "one answer, then quiet");
+    }
+
+    #[test]
+    fn a_test_keeps_listening() {
+        let s = armed(true);
+        let out = nod_through(&s);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Outcome::Gesture { test: true, .. }))
+        );
+        assert!(s.lock().gestures_until.is_some());
+    }
+
+    #[test]
+    fn motion_is_ignored_unless_someone_listens() {
+        let s = Sensors::default();
+        assert!(nod_through(&s).is_empty());
+        let s = armed(false);
+        s.lock().head_on = false;
+        assert!(nod_through(&s).is_empty());
+    }
+
+    #[test]
+    fn the_pulse_is_taken_only_under_a_lease_and_only_if_it_is_one() {
+        let frame =
+            |bpm| fixtures::report_frame(&[(service::HEART_RATE, fixtures::hr_report(bpm, 1))]);
+        let s = Sensors::default();
+        assert!(s.on_raw(&frame(70)).is_empty());
+        s.lock().heart_until = Some(Instant::now() + Duration::from_secs(10));
+        assert!(matches!(
+            s.on_raw(&frame(70)).as_slice(),
+            [Outcome::Heart(70)]
+        ));
+        assert!(s.on_raw(&frame(0)).is_empty());
+        assert!(s.on_raw(&frame(250)).is_empty());
+    }
+
+    #[test]
+    fn acknowledgements_are_counted() {
+        let s = Sensors::default();
+        s.on_raw(hr::CONNECT4_ACK);
+        s.on_raw(&fixtures::ack_frame(service::ACTIVITY));
+        s.on_raw(&fixtures::ack_frame(service::HEART_RATE));
+        s.on_raw(&fixtures::ack_frame(service::HEART_RATE));
+        let a = s.acks();
+        assert_eq!((a.connect4, a.stop_head, a.heart), (1, 1, 2));
+    }
+
+    #[test]
+    fn a_link_that_goes_takes_the_streams_with_it() {
+        let s = armed(false);
+        s.lock().heart_on = true;
+        s.link_down();
+        let i = s.lock();
+        assert!(!i.head_on && !i.heart_on);
+    }
+
+    #[test]
+    fn the_counter_stays_a_one_byte_varint() {
+        let s = Sensors::default();
+        for _ in 0..300 {
+            let n = s.next_seq();
+            assert!((1..=127).contains(&n));
+        }
+    }
+}

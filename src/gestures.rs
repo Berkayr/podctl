@@ -486,6 +486,8 @@ pub struct Settings {
     pub arm_on: Vec<String>,
     pub thresholds: Thresholds,
     pub scales: Scales,
+    /// Receive MTU asked of the buds' channel; 0 leaves the kernel's.
+    pub rx_mtu: u16,
 }
 
 impl Default for Settings {
@@ -499,6 +501,7 @@ impl Default for Settings {
             arm_on: Vec::new(),
             thresholds: Thresholds::default(),
             scales: Scales::default(),
+            rx_mtu: 2582,
         }
     }
 }
@@ -615,6 +618,13 @@ fn from_text(text: &str) -> Settings {
                     s.thresholds.refractory_s = x / 1000.0;
                 }
             }
+            "rx_mtu" => {
+                if let Ok(x) = v.parse::<u16>()
+                    && (x == 0 || x >= 672)
+                {
+                    s.rx_mtu = x;
+                }
+            }
             "gyro_dps_per_lsb" => num(&mut s.scales.dps_per_lsb),
             "accel_g_per_lsb" => num(&mut s.scales.g_per_lsb),
             _ => {}
@@ -690,8 +700,8 @@ mod tests {
 
     fn sample(m: &Mount, i: usize, k: &Motion) -> Sample {
         let mut gyro = [0.0; 3];
-        for n in 0..3 {
-            gyro[n] = k.yaw * m.down[n] + k.pitch * m.ear[n] + k.roll * m.front[n];
+        for (n, g) in gyro.iter_mut().enumerate() {
+            *g = k.yaw * m.down[n] + k.pitch * m.ear[n] + k.roll * m.front[n];
         }
         Sample {
             t: i as f64 / HZ,

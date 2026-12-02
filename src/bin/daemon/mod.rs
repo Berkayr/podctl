@@ -7,6 +7,7 @@ mod battery;
 mod link;
 mod media;
 mod scan;
+mod sensors;
 mod server;
 
 use std::sync::Arc;
@@ -80,6 +81,8 @@ pub struct Daemon {
     /// for the mode the state already held answered "ok" without the
     /// buds having said anything at all.
     settings_echo: tokio::sync::watch::Sender<u64>,
+    /// Head gestures and heart rate: who wants them, what they found.
+    sensors: sensors::Sensors,
 }
 
 impl Daemon {
@@ -102,6 +105,7 @@ impl Daemon {
             resync: tokio::sync::watch::Sender::new(0),
             polled: tokio::sync::watch::Sender::new(false),
             settings_echo: tokio::sync::watch::Sender::new(0),
+            sensors: sensors::Sensors::default(),
         }
     }
 
@@ -120,6 +124,9 @@ impl Daemon {
     /// CLI-driven setters can write outgoing frames.
     pub async fn set_aap_stream(&self, stream: Option<std::sync::Arc<podctl::l2cap::L2capStream>>) {
         let linked = stream.is_some();
+        if !linked {
+            self.sensors.link_down();
+        }
         *self.aap_stream.write().await = stream;
         let mut s = self.state.write().await;
         s.aap_linked = linked;
@@ -474,6 +481,10 @@ impl Daemon {
             Request::SetOneBudAnc { on } => self.set_one_bud_anc(on).await,
             Request::SetChimeVolume { level } => self.set_chime_volume(level).await,
             Request::SetAutoAncLevel { level } => self.set_auto_anc_level(level).await,
+
+            Request::GesturesArm { seconds, test } => self.gestures_arm(seconds, test).await,
+            Request::GesturesDisarm => self.gestures_disarm().await,
+            Request::HeartRate { seconds } => self.heart_rate_lease(seconds).await,
 
             Request::DebugEmitCaseLid { open } => {
                 self.state.write().await.case_lid_open = Some(open);

@@ -402,8 +402,23 @@ arm_seconds = 20
 # min_peak_dps = 60  walk_rms_g = 0.35  interval_ms = 20  rx_mtu = 2582
 ```
 
-`podctl watch` prints each gesture (`{"event":"gesture","gesture":"nod",...}`),
-and `podctl status` shows the last heart rate. The detector is plain
+`podctl --json watch` emits schema-1 events like these:
+
+```jsonl
+{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple","test":false}}
+{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":false}}
+{"schema":1,"ok":true,"kind":"event","data":{"event":"gesture","gesture":"nod","action":"accept","peak_dps":91.0,"test":true,"test_session":"2"}}
+```
+
+The daemon stamps `test` when it detects the gesture. A test detection
+also has an opaque `test_session` string, unique per lease for the life
+of the daemon. The head stream has one shared lease, and each arm request
+replaces it. A normal arm starts a fresh detector, including after a test
+expires. Stem presses always carry `test: false`; they come from separate
+notifications, and the raw stem mask is configured on the AAP connection.
+Older daemon events can lack `test`, which leaves their origin unknown.
+
+`podctl status` shows the last heart rate. The detector is plain
 signal processing on the gyroscope (turn rate about gravity for a shake,
 along a tracked horizontal axis for a nod; at least four alternating
 swings, rejected while the accelerometer says you are walking) and is

@@ -162,9 +162,8 @@ fn status(out: Output) -> Result<i32, CliError> {
 fn test(secs: u32, out: Output) -> Result<i32, CliError> {
     let verb = "gestures";
     let mut events = listener(verb)?;
-    let mut c = connect(verb)?;
     ask(
-        &mut c,
+        &mut connect(verb)?,
         verb,
         &Request::GesturesArm {
             seconds: secs,
@@ -188,8 +187,10 @@ fn test(secs: u32, out: Output) -> Result<i32, CliError> {
                 let wanted = matches!(
                     &resp,
                     Response::Event(
-                        Event::Gesture { .. }
-                            | Event::GestureRejected { .. }
+                        Event::Gesture {
+                            test: Some(true) | None,
+                            ..
+                        } | Event::GestureRejected { .. }
                             | Event::GesturesArmed { .. }
                             | Event::MotionStats { .. }
                             | Event::SensorError { .. }
@@ -213,7 +214,7 @@ fn test(secs: u32, out: Output) -> Result<i32, CliError> {
             }
         }
     }
-    let _ = c.request(&Request::GesturesDisarm, Duration::from_secs(5));
+    // The test lease expires on the daemon; a global disarm could end a newer lease.
     result
 }
 

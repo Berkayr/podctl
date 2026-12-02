@@ -148,7 +148,7 @@ Output latency offset; negative values delay audio.
 .TP
 .B watch, w
 Live event stream until interrupt: connection, battery, in-ear, case lid,
-mode, conversation awareness. With
+mode, conversation awareness, stem presses and head gestures. With
 .B --json
 one event object per line.
 .TP
@@ -471,6 +471,17 @@ a
 object per window. Errors go to standard output as an
 .I err
 object, not to standard error.
+.PP
+Movement events carry a boolean
+.B data.test
+set at detection time. It is false for normal head gestures and all stem
+presses. Test head gestures have
+.B data.test
+set to true and carry
+.BR data.test_session ,
+an opaque string unique per head-motion lease for the life of the daemon.
+Each arm request replaces the shared head-motion lease. Older daemon
+events may lack these fields.
 .PP
 Values are spelled the way the command line takes them
 .RB ( \(dqanc\(dq ", not " \(dqnoise_cancellation\(dq ),

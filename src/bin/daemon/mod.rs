@@ -308,7 +308,11 @@ impl Daemon {
             *count = count.saturating_add(1);
             Self::touch(&mut s);
         }
-        self.broadcast_event(Event::Press { side, kind });
+        self.broadcast_event(Event::Press {
+            side,
+            kind,
+            test: Some(false),
+        });
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

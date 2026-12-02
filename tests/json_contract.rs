@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use podctl::model::{DeviceState, MicSelection, Mode, Profile};
+use podctl::model::{DeviceState, Event, MicSelection, Mode, Profile};
 
 /// A directory that does not exist, so there is no socket to find and
 /// the CLI falls back to running in-process. Nothing is created, so
@@ -66,6 +66,19 @@ fn json_is_one_line_unless_asked_otherwise() {
     }
     let pretty = podctl(&["version", "--json", "--pretty"]);
     assert!(String::from_utf8_lossy(&pretty.stdout).lines().count() > 1);
+}
+
+#[test]
+fn legacy_movement_events_keep_their_origin_unknown() {
+    for data in [
+        serde_json::json!({"event": "press", "side": "right", "kind": "triple"}),
+        serde_json::json!({
+            "event": "gesture", "gesture": "nod", "action": "accept", "peak_dps": 91.0,
+        }),
+    ] {
+        let event: Event = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), data);
+    }
 }
 
 /// An error goes to stdout as an envelope (stderr stays empty) with the

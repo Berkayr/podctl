@@ -427,7 +427,7 @@ pub fn print_event(e: &Event) {
                 on_off(*conv == podctl::ConvAwareness::On)
             )
         }
-        Event::Press { side, kind } => {
+        Event::Press { side, kind, .. } => {
             let s = match side {
                 Side::Left => "L",
                 Side::Right => "R",

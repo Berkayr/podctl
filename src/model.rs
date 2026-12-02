@@ -433,6 +433,9 @@ pub enum Event {
     Press {
         side: Side,
         kind: PressKind,
+        /// Explicitly false for raw stem reports. Absent on older daemon events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test: Option<bool>,
     },
     SettingsChanged,
     /// A nod or a shake, with what it answers (accept or decline).
@@ -440,6 +443,12 @@ pub enum Event {
         gesture: crate::gestures::Gesture,
         action: String,
         peak_dps: f32,
+        /// Whether the detection was made under a test lease, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test: Option<bool>,
+        /// Opaque identifier of the test lease, scoped to this daemon instance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_session: Option<String>,
     },
     /// A swing that looked like a gesture and was thrown away. Only
     /// sent while `gestures test` is running.

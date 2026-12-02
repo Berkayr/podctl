@@ -42,9 +42,16 @@ struct Acks {
     heart: u32,
 }
 
-struct Inner {
-    gestures_until: Option<Instant>,
+#[derive(Clone, Copy)]
+struct GestureLease {
+    until: Instant,
+    id: u64,
     test: bool,
+}
+
+struct Inner {
+    gesture_lease: Option<GestureLease>,
+    next_lease_id: u64,
     heart_until: Option<Instant>,
     head_on: bool,
     heart_on: bool,
@@ -60,6 +67,27 @@ struct Inner {
     stats: Stats,
     stats_at: Instant,
     warned_busy: bool,
+}
+
+impl Inner {
+    fn arm_gestures(&mut self, until: Instant, test: bool, settings: &gestures::Settings) {
+        self.next_lease_id += 1;
+        self.gesture_lease = Some(GestureLease {
+            until,
+            id: self.next_lease_id,
+            test,
+        });
+        self.detector = Detector::new(settings.thresholds);
+        self.clock = Clock::new(f64::from(settings.interval_ms) / 1000.0);
+        self.scales = settings.scales;
+        if !self.head_on {
+            self.interval_us = settings.interval_ms * 1000;
+        }
+    }
+
+    fn active_gesture_lease(&self, now: Instant) -> Option<GestureLease> {
+        self.gesture_lease.filter(|lease| now < lease.until)
+    }
 }
 
 #[derive(Default)]
@@ -78,8 +106,8 @@ impl Default for Sensors {
         let s = gestures::Settings::default();
         Self {
             inner: Mutex::new(Inner {
-                gestures_until: None,
-                test: false,
+                gesture_lease: None,
+                next_lease_id: 0,
                 heart_until: None,
                 head_on: false,
                 heart_on: false,
@@ -103,7 +131,10 @@ impl Default for Sensors {
 /// What the AAP thread found in a frame.
 pub enum Outcome {
     Heart(u8),
-    Gesture { detection: Detection, test: bool },
+    Gesture {
+        detection: Detection,
+        test_session: Option<u64>,
+    },
     Rejected(Reason),
 }
 
@@ -152,7 +183,12 @@ impl Sensors {
         {
             out.push(Outcome::Heart(r.bpm));
         }
-        if i.head_on && i.gestures_until.is_some_and(|u| now < u) {
+        if i.head_on
+            && let Some(lease) = i.active_gesture_lease(now)
+        {
+            // The lease and detector share the lock. Dispatch must use this
+            // origin even if another request changes the lease in the meantime.
+            let test_session = lease.test.then_some(lease.id);
             let scales = i.scales;
             for m in wire::motion_in(buf, scales) {
                 i.last_motion = Some(now);
@@ -167,17 +203,21 @@ impl Sensors {
                     accel_g: m.accel_g,
                     gravity_g: m.gravity_g,
                 };
-                let test = i.test;
                 match i.detector.feed(&sample) {
                     Some(Verdict::Gesture(detection)) => {
-                        out.push(Outcome::Gesture { detection, test });
-                        if !test {
+                        out.push(Outcome::Gesture {
+                            detection,
+                            test_session,
+                        });
+                        if test_session.is_none() {
                             // One answer is all a call wants.
-                            i.gestures_until = None;
+                            i.gesture_lease = None;
                             break;
                         }
                     }
-                    Some(Verdict::Rejected(why)) if test => out.push(Outcome::Rejected(why)),
+                    Some(Verdict::Rejected(why)) if test_session.is_some() => {
+                        out.push(Outcome::Rejected(why));
+                    }
                     _ => {}
                 }
             }
@@ -239,14 +279,11 @@ impl Daemon {
         let secs = seconds.clamp(1, MAX_GESTURE_SECS);
         {
             let mut i = self.sensors.lock();
-            i.gestures_until = Some(Instant::now() + Duration::from_secs(u64::from(secs)));
-            i.test = test;
-            i.detector = Detector::new(settings.thresholds);
-            i.clock = Clock::new(f64::from(settings.interval_ms) / 1000.0);
-            i.scales = settings.scales;
-            if !i.head_on {
-                i.interval_us = settings.interval_ms * 1000;
-            }
+            i.arm_gestures(
+                Instant::now() + Duration::from_secs(u64::from(secs)),
+                test,
+                &settings,
+            );
         }
         info!(seconds = secs, test, "head gestures armed");
         self.sensor_tick().await;
@@ -254,7 +291,7 @@ impl Daemon {
     }
 
     pub async fn gestures_disarm(&self) -> Response {
-        self.sensors.lock().gestures_until = None;
+        self.sensors.lock().gesture_lease = None;
         self.sensor_tick().await;
         Response::ok_done()
     }
@@ -292,12 +329,10 @@ impl Daemon {
                 wire::heart_rate_model(m),
             )
         };
-        let now = Instant::now();
         let snap = {
             let mut i = self.sensors.lock();
-            if i.gestures_until.is_some_and(|u| now >= u) {
-                i.gestures_until = None;
-            }
+            let now = Instant::now();
+            i.gesture_lease = i.active_gesture_lease(now);
             if i.heart_until.is_some_and(|u| now >= u) {
                 i.heart_until = None;
             }
@@ -305,7 +340,7 @@ impl Daemon {
                 i.head_on = false;
                 i.heart_on = false;
             }
-            let head_want = linked && supported_head && i.gestures_until.is_some();
+            let head_want = linked && supported_head && i.gesture_lease.is_some();
             let heart_want = linked && supported_heart && i.heart_until.is_some() && !head_want;
             if i.heart_until.is_some() && head_want && !i.warned_busy {
                 i.warned_busy = true;
@@ -317,10 +352,10 @@ impl Daemon {
             let silent = i.head_on
                 && now.duration_since(i.last_motion.unwrap_or(i.head_started)) > MOTION_SILENCE;
             let armed = (
-                i.gestures_until.is_some(),
-                i.test && i.gestures_until.is_some(),
+                i.gesture_lease.is_some(),
+                i.gesture_lease.is_some_and(|lease| lease.test),
             );
-            let stats = (i.test && head_want && now.duration_since(i.stats_at) >= STATS_EVERY)
+            let stats = (armed.1 && head_want && now.duration_since(i.stats_at) >= STATS_EVERY)
                 .then(|| {
                     i.stats_at = now;
                     std::mem::take(&mut i.stats)
@@ -334,6 +369,7 @@ impl Daemon {
                 silent,
                 armed,
                 i.announced,
+                i.gesture_lease,
                 stats,
             )
         };
@@ -346,6 +382,7 @@ impl Daemon {
             silent,
             armed,
             announced,
+            lease,
             stats,
         ) = snap;
 
@@ -385,7 +422,10 @@ impl Daemon {
             && let Err(e) = self.start_head(interval_us).await
         {
             self.sensor_failed("gestures", &e);
-            self.sensors.lock().gestures_until = None;
+            let mut i = self.sensors.lock();
+            if i.gesture_lease.map(|lease| lease.id) == lease.map(|lease| lease.id) {
+                i.gesture_lease = None;
+            }
         }
         if heart_want
             && !heart_on
@@ -520,7 +560,7 @@ impl Daemon {
     pub async fn stop_sensors(&self) {
         let (head, heart) = {
             let mut i = self.sensors.lock();
-            i.gestures_until = None;
+            i.gesture_lease = None;
             i.heart_until = None;
             (i.head_on, i.heart_on)
         };
@@ -546,8 +586,12 @@ impl Daemon {
                 }
                 self.broadcast_event(Event::HeartRate { bpm });
             }
-            Outcome::Gesture { detection, test } => {
+            Outcome::Gesture {
+                detection,
+                test_session,
+            } => {
                 let g = detection.gesture;
+                let test = test_session.is_some();
                 info!(
                     gesture = g.as_str(),
                     peak = detection.peak_dps,
@@ -558,6 +602,8 @@ impl Daemon {
                     gesture: g,
                     action: g.action().to_string(),
                     peak_dps: detection.peak_dps,
+                    test: Some(test),
+                    test_session: test_session.map(|id| id.to_string()),
                 });
                 // A test shows what is found and does nothing about it.
                 if !test {
@@ -625,10 +671,19 @@ mod tests {
         {
             let mut i = s.lock();
             i.head_on = true;
-            i.test = test;
-            i.gestures_until = Some(Instant::now() + Duration::from_secs(60));
         }
+        arm(&s, test);
         s
+    }
+
+    fn arm(s: &Sensors, test: bool) -> u64 {
+        let mut i = s.lock();
+        i.arm_gestures(
+            Instant::now() + Duration::from_secs(60),
+            test,
+            &gestures::Settings::default(),
+        );
+        i.gesture_lease.unwrap().id
     }
 
     /// Encode a 2 Hz nod sampled at 50 Hz as AAP motion packets.
@@ -687,7 +742,7 @@ mod tests {
         };
         assert_eq!(
             Envelope::ok("event", press).line(),
-            r#"{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple"}}"#
+            r#"{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple","test":false}}"#
         );
         let Response::Event(head @ Event::Gesture { peak_dps, .. }) = read_response().await else {
             panic!("expected a head gesture after the stem press");
@@ -696,7 +751,7 @@ mod tests {
         assert_eq!(
             Envelope::ok("event", head).line(),
             format!(
-                r#"{{"schema":1,"ok":true,"kind":"event","data":{{"event":"gesture","gesture":"nod","action":"accept","peak_dps":{}}}}}"#,
+                r#"{{"schema":1,"ok":true,"kind":"event","data":{{"event":"gesture","gesture":"nod","action":"accept","peak_dps":{},"test":true,"test_session":"1"}}}}"#,
                 serde_json::to_string(&peak_dps).unwrap()
             )
         );
@@ -713,23 +768,81 @@ mod tests {
         let found: Vec<_> = out
             .iter()
             .filter_map(|o| match o {
-                Outcome::Gesture { detection, test } => Some((detection.gesture, *test)),
+                Outcome::Gesture {
+                    detection,
+                    test_session,
+                } => Some((detection.gesture, *test_session)),
                 _ => None,
             })
             .collect();
-        assert_eq!(found, vec![(Gesture::Nod, false)]);
-        assert!(s.lock().gestures_until.is_none(), "one answer, then quiet");
+        assert_eq!(found, vec![(Gesture::Nod, None)]);
+        assert!(s.lock().gesture_lease.is_none(), "one answer, then quiet");
     }
 
     #[test]
-    fn a_test_keeps_listening() {
+    fn a_test_labels_detections_until_the_lease_expires() {
         let s = armed(true);
+        let first = s.lock().gesture_lease.unwrap().id;
         let out = nod_through(&s);
-        assert!(
-            out.iter()
-                .any(|o| matches!(o, Outcome::Gesture { test: true, .. }))
-        );
-        assert!(s.lock().gestures_until.is_some());
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Outcome::Gesture { test_session: Some(id), .. } if *id == first
+        )));
+        assert_eq!(s.lock().gesture_lease.unwrap().id, first);
+
+        let next = arm(&s, true);
+        assert_ne!(first, next);
+        assert!(nod_through(&s).iter().any(|o| matches!(
+            o,
+            Outcome::Gesture { test_session: Some(id), .. } if *id == next
+        )));
+        s.lock().gesture_lease.as_mut().unwrap().until = Instant::now();
+        assert!(nod_through(&s).is_empty());
+
+        arm(&s, false);
+        assert!(matches!(
+            nod_through(&s).as_slice(),
+            [Outcome::Gesture {
+                test_session: None,
+                ..
+            }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn changing_the_lease_between_detection_and_dispatch_keeps_the_origin() {
+        let daemon = Daemon {
+            sensors: armed(false),
+            ..Daemon::new()
+        };
+        let normal = nod_through(&daemon.sensors).pop().unwrap();
+        let session = arm(&daemon.sensors, true);
+        let test = nod_through(&daemon.sensors)
+            .into_iter()
+            .find(|o| matches!(o, Outcome::Gesture { .. }))
+            .unwrap();
+
+        // Even while a test is active, a detection from before its start is normal.
+        assert!(matches!(
+            normal,
+            Outcome::Gesture {
+                test_session: None,
+                ..
+            }
+        ));
+        assert!(matches!(daemon.gestures_disarm().await, Response::Done));
+        let replacement = arm(&daemon.sensors, true);
+        assert_ne!(session, replacement);
+        let mut events = daemon.subscribe();
+        daemon.apply_sensor(test).await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::Gesture {
+                test: Some(true),
+                test_session: Some(id),
+                ..
+            } if id == session.to_string()
+        ));
     }
 
     #[test]

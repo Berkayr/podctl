@@ -18,6 +18,10 @@ const BDADDR_BREDR: u8 = 0x00;
 /// cancellable).
 const SOCK_NONBLOCK: i32 = 0o4000;
 const SOL_SOCKET: i32 = 1;
+const SOL_L2CAP: i32 = 6;
+const L2CAP_OPTIONS: i32 = 1;
+/// `struct l2cap_options`: omtu, imtu, flush_to, mode, fcs, max_tx, txwin.
+const L2CAP_OPTIONS_LEN: usize = 12;
 const SO_ERROR: i32 = 4;
 const SO_SNDTIMEO: i32 = 21;
 const SO_RCVTIMEO: i32 = 20;
@@ -94,6 +98,20 @@ impl L2capStream {
         timeout: Duration,
         cancel: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
+        Self::connect_with(mac, psm, timeout, cancel, None)
+    }
+
+    /// `connect`, asking for a receive MTU first. The buds announce
+    /// more over a channel that can take bigger packets than the
+    /// kernel's default of 672 bytes. A kernel that refuses the option
+    /// connects with its default.
+    pub fn connect_with(
+        mac: &str,
+        psm: u16,
+        timeout: Duration,
+        cancel: &dyn Fn() -> bool,
+        rx_mtu: Option<u16>,
+    ) -> io::Result<Self> {
         let bdaddr = parse_mac(mac).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad MAC '{mac}'"))
         })?;
@@ -109,6 +127,10 @@ impl L2capStream {
             return Err(last_err());
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if let Some(mtu) = rx_mtu {
+            // Best effort: the channel works without it.
+            let _ = set_rx_mtu(owned.as_raw_fd(), mtu);
+        }
 
         let addr = SockaddrL2 {
             l2_family: AF_BLUETOOTH as u16,
@@ -218,6 +240,43 @@ fn wait_connected(fd: RawFd, timeout: Duration, cancel: &dyn Fn() -> bool) -> io
     }
 }
 
+/// Put `mtu` into the `imtu` field of an `l2cap_options` block.
+fn with_imtu(mut opts: [u8; L2CAP_OPTIONS_LEN], mtu: u16) -> [u8; L2CAP_OPTIONS_LEN] {
+    opts[2..4].copy_from_slice(&mtu.to_ne_bytes());
+    opts
+}
+
+fn set_rx_mtu(fd: RawFd, mtu: u16) -> io::Result<()> {
+    let mut opts = [0u8; L2CAP_OPTIONS_LEN];
+    let mut len = L2CAP_OPTIONS_LEN as u32;
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            SOL_L2CAP,
+            L2CAP_OPTIONS,
+            opts.as_mut_ptr().cast::<c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(last_err());
+    }
+    let opts = with_imtu(opts, mtu);
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            SOL_L2CAP,
+            L2CAP_OPTIONS,
+            opts.as_ptr().cast::<c_void>(),
+            L2CAP_OPTIONS_LEN as u32,
+        )
+    };
+    if rc < 0 {
+        return Err(last_err());
+    }
+    Ok(())
+}
+
 fn set_blocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { fcntl(fd, F_GETFL, 0) };
     if flags < 0 {
@@ -308,6 +367,17 @@ mod tests {
     use super::{Duration, Instant, L2capStream, SO_RCVTIMEO, parse_mac, set_timeout};
     use std::io::Read;
     use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    #[test]
+    fn the_receive_mtu_goes_into_the_imtu_field_only() {
+        let mut before = [0xAAu8; 12];
+        before[2] = 0;
+        before[3] = 0;
+        let after = super::with_imtu(before, 2582);
+        assert_eq!(u16::from_ne_bytes([after[2], after[3]]), 2582);
+        assert_eq!(&after[..2], &before[..2]);
+        assert_eq!(&after[4..], &before[4..]);
+    }
 
     #[test]
     fn mac_reverses() {

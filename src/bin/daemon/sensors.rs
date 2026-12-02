@@ -631,10 +631,9 @@ mod tests {
         s
     }
 
-    /// Feed a 2 Hz nod at 50 Hz into the frame reader.
-    fn nod_through(s: &Sensors) -> Vec<Outcome> {
-        let mut out = Vec::new();
-        for n in 0..250u64 {
+    /// Encode a 2 Hz nod sampled at 50 Hz as AAP motion packets.
+    fn nod_packets() -> impl Iterator<Item = Vec<u8>> {
+        (0..250u64).map(|n| {
             let rate = if (50..170).contains(&n) {
                 // Gravity is on the third axis, so the first one is
                 // horizontal.
@@ -642,9 +641,69 @@ mod tests {
             } else {
                 0
             };
-            out.extend(s.on_raw(&motion_frame([rate, 0, 0], 1_000_000_000 + n * 20_000_000)));
+            motion_frame([rate, 0, 0], 1_000_000_000 + n * 20_000_000)
+        })
+    }
+
+    fn nod_through(s: &Sensors) -> Vec<Outcome> {
+        nod_packets().flat_map(|packet| s.on_raw(&packet)).collect()
+    }
+
+    #[tokio::test]
+    async fn aap_stem_and_head_packets_share_one_watch_stream() {
+        use crate::daemon::{aap::handle_packet, server::handle_connection};
+        use podctl::json::Envelope;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        let daemon = Arc::new(Daemon {
+            sensors: armed(true),
+            ..Daemon::new()
+        });
+        let (client, server) = UnixStream::pair().unwrap();
+        let watch = tokio::spawn(handle_connection(server, Arc::clone(&daemon)));
+        let mut client = BufReader::new(client);
+        client.write_all(b"{\"op\":\"watch\"}\n").await.unwrap();
+        let mut responses = client.lines();
+        let mut read_response = async || {
+            let line = tokio::time::timeout(Duration::from_secs(2), responses.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            serde_json::from_str::<Response>(&line).unwrap()
+        };
+        assert!(matches!(read_response().await, Response::Done));
+        assert!(matches!(read_response().await, Response::State(_)));
+
+        let stem = [0x04, 0x00, 0x04, 0x00, 0x19, 0x00, 0x07, 0x02];
+        handle_packet(&daemon, &stem).await;
+        for packet in nod_packets() {
+            handle_packet(&daemon, &packet).await;
         }
-        out
+
+        let Response::Event(press) = read_response().await else {
+            panic!("expected a press event after the watch snapshot");
+        };
+        assert_eq!(
+            Envelope::ok("event", press).line(),
+            r#"{"schema":1,"ok":true,"kind":"event","data":{"event":"press","side":"right","kind":"triple"}}"#
+        );
+        let Response::Event(head @ Event::Gesture { peak_dps, .. }) = read_response().await else {
+            panic!("expected a head gesture after the stem press");
+        };
+        assert!(peak_dps.is_finite() && peak_dps > 0.0);
+        assert_eq!(
+            Envelope::ok("event", head).line(),
+            format!(
+                r#"{{"schema":1,"ok":true,"kind":"event","data":{{"event":"gesture","gesture":"nod","action":"accept","peak_dps":{}}}}}"#,
+                serde_json::to_string(&peak_dps).unwrap()
+            )
+        );
+        assert_eq!(daemon.snapshot().await.press_counts.right_triple, 1);
+
+        drop(responses);
+        watch.await.unwrap().unwrap();
     }
 
     #[test]

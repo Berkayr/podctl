@@ -35,8 +35,8 @@ more for loud music, less for quiet (tied to `podctl conv`).
 Spatial audio, loud-sound reduction and the per-bud press-action /
 tone-on-press configs are not implemented — their AAP setting IDs
 aren't pinned down yet, and asking for one answers with a clear error
-rather than pretending. Press *events* (which bud, how many taps) are
-likewise unimplemented: the parser exists, the opcode doesn't.
+rather than pretending. `podctl watch` shows stem presses reported by
+the buds, including which bud and the kind of press.
 
 Two optional desktop components ship alongside the CLI:
 
@@ -335,11 +335,15 @@ Frames are:
 
 Battery (`0x04`) and in-ear (`0x06`) arrive unsolicited, as do settings
 echoes (`0x09`); those same families are written back to change a
-setting. Button presses are *not* wired up — `aap::parse_press` and the
-`press counts` block in `podctl status` are ready for it, but no press
-opcode has been confirmed yet, so the counters stay at zero and
-`podctl watch` never emits a press event. See `src/aap.rs` for the
-opcode table.
+setting. Stem presses (`0x19`) appear in `podctl watch` and increment the
+press counts in `podctl status`. To request raw gestures for all four
+press types, set `raw_gestures = 15` in `$XDG_CONFIG_HOME/podctl/daemon.toml`
+(`~/.config/podctl/daemon.toml` by default) and reconnect. The daemon
+sends AAP setting `0x39` with the selected bits (1 single, 2 double,
+4 triple, 8 hold) on each new AAP connection. Raw reporting is opt-in
+and may affect the buds' normal media-key behavior. To turn it off after
+using it, set `raw_gestures = 0` and reconnect. With the key omitted by
+default, podctl sends no mask and the buds keep their existing behavior.
 
 ## The case lid over Bluetooth LE
 

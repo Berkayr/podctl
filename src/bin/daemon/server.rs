@@ -100,7 +100,7 @@ pub async fn serve(daemon: Arc<Daemon>) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_connection(sock: UnixStream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
+pub(super) async fn handle_connection(sock: UnixStream, daemon: Arc<Daemon>) -> anyhow::Result<()> {
     let (rx, mut tx) = sock.into_split();
     let mut lines = BufReader::new(rx.take(MAX_REQUEST_BYTES)).lines();
 

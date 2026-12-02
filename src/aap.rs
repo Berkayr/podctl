@@ -15,6 +15,7 @@ pub mod op {
     pub const SETTINGS: u8 = 0x09;
     pub const SUBSCRIBE_NOTIF: u8 = 0x0F;
     pub const METADATA: u8 = 0x1d;
+    pub const STEM_PRESS: u8 = 0x19;
     pub const RENAME: u8 = 0x1A;
     /// Also the request for the proximity keys (payload `05 00`).
     pub const REQUEST_INFO: u8 = 0x30;
@@ -33,6 +34,7 @@ pub mod setting {
     pub const ONE_BUD_ANC: u8 = 0x1b; // 1=enabled, 2=disabled
     pub const CHIME_VOLUME: u8 = 0x1f; // 0..100 (?)
     pub const CONV_AWARE: u8 = 0x28; // 1=enabled, 2=disabled
+    pub const RAW_GESTURES: u8 = 0x39;
     pub const AUTO_ANC_LEVEL: u8 = 0x2e; // 0..100
 }
 
@@ -429,19 +431,21 @@ pub fn parse_in_ear(payload: &[u8]) -> Option<crate::model::InEar> {
 }
 
 pub fn parse_press(payload: &[u8]) -> Option<(crate::model::Side, crate::model::PressKind)> {
-    if payload.len() < 2 {
+    use crate::model::{PressKind, Side};
+
+    let &[kind, side] = payload else {
         return None;
-    }
-    let side = match payload[0] {
-        0 => crate::model::Side::Left,
-        1 => crate::model::Side::Right,
+    };
+    let kind = match kind {
+        0x05 => PressKind::Single,
+        0x06 => PressKind::Double,
+        0x07 => PressKind::Triple,
+        0x08 => PressKind::Long,
         _ => return None,
     };
-    let kind = match payload[1] {
-        1 => crate::model::PressKind::Single,
-        2 => crate::model::PressKind::Double,
-        3 => crate::model::PressKind::Triple,
-        4 => crate::model::PressKind::Long,
+    let side = match side {
+        0x01 => Side::Left,
+        0x02 => Side::Right,
         _ => return None,
     };
     Some((side, kind))
@@ -479,6 +483,43 @@ mod tests {
         assert_eq!(parse_model_number(&payload[..5]), None);
         assert_eq!(parse_model_number(&rest[6..]), None);
         assert_eq!(parse_model_number(b"Test AirPods\0A30\0"), None);
+    }
+
+    #[test]
+    fn stem_notifications_decode_kind_then_side() {
+        use crate::model::{PressKind, Side};
+
+        for (byte, kind) in [
+            (0x05, PressKind::Single),
+            (0x06, PressKind::Double),
+            (0x07, PressKind::Triple),
+            (0x08, PressKind::Long),
+        ] {
+            for (stem, side) in [(0x01, Side::Left), (0x02, Side::Right)] {
+                let frame =
+                    Frame::parse(&[0x04, 0x00, 0x04, 0x00, 0x19, 0x00, byte, stem]).unwrap();
+                assert_eq!((frame.opcode, frame.subop), (op::STEM_PRESS, 0));
+                assert_eq!(parse_press(&frame.payload), Some((side, kind)));
+            }
+        }
+        for bad in [
+            &[0x05][..],
+            &[0x04, 0x01],
+            &[0x05, 0x03],
+            &[0x06, 0x02, 0x00],
+        ] {
+            assert_eq!(parse_press(bad), None);
+        }
+    }
+
+    #[test]
+    fn raw_gesture_mask_uses_setting_39() {
+        for mask in [0x00, 0x01, 0x02, 0x04, 0x08, 0x0f] {
+            assert_eq!(
+                write_setting(setting::RAW_GESTURES, mask).encode(),
+                [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x39, mask, 0, 0, 0]
+            );
+        }
     }
 
     #[test]

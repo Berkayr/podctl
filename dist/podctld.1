@@ -71,6 +71,14 @@ Directory for the socket (default
 .B SIGTERM, SIGINT
 Initiate graceful shutdown: drain in-flight requests, remove the socket
 file, exit 0.
+.SH RAW STEM GESTURES
+Set
+.BR raw_gestures " = " 15
+in
+.I daemon.toml
+for an optional raw stem-gesture mask, sent on each AAP connection.
+Sum 1 (single), 2 (double), 4 (triple) and 8 (hold), or use 0 to
+disable raw reporting. By default the daemon leaves the mask alone.
 .SH BATTERY IN THE DESKTOP
 While the buds are connected the daemon registers their level with
 BlueZ's battery provider API, which puts the AirPods in the desktop's

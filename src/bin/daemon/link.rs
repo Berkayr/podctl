@@ -110,7 +110,9 @@ pub async fn run(daemon: Arc<Daemon>) {
                 s.in_ear = cached_in_ear;
                 s.info = cached_info;
                 s.case_lid_open = cached_lid;
-                s.press_counts = cached_presses;
+                if !other_device {
+                    s.press_counts = cached_presses;
+                }
                 s.settings = cached_settings;
                 // Capabilities are sticky: one bad `bluetoothctl` poll
                 // returns no device → Unknown caps, which would make the

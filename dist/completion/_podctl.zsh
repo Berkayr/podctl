@@ -33,6 +33,8 @@ _podctl() {
         'watch:live event stream'
         'meter:live RMS / peak meter'
         'bar:a line per change for status bars'
+        'gestures:answer with a nod or a shake'
+        'heart:heart rate (AirPods Pro 3)'
         'ble:listen for the case over LE'
         'tray:status-bar icon'
         'popup:show the case bubble now'
@@ -172,6 +174,17 @@ _podctl() {
                 *) compadd --format --once --low --low-color --away --prefix ;;
             esac
             ;;
+        gestures)
+            case $argpos in
+                1) compadd on off status arm test ;;
+            esac
+            ;;
+        heart)
+            case $argpos in
+                1) compadd --watch ;;
+                *) compadd --watch ;;
+            esac
+            ;;
         ble)
             case $argpos in
                 1) compadd on off ;;
@@ -207,7 +220,7 @@ _podctl() {
             ;;
         help)
             case $argpos in
-                1) compadd status battery ping mode conv spatial ear mic loud-reduction press tone-on-press rename one-bud-anc auto-anc chime connect disconnect pair unpair list auto-connect volume mute profile codec default latency watch meter bar ble tray popup reboot completion debug install uninstall help version ;;
+                1) compadd status battery ping mode conv spatial ear mic loud-reduction press tone-on-press rename one-bud-anc auto-anc chime connect disconnect pair unpair list auto-connect volume mute profile codec default latency watch meter bar gestures heart ble tray popup reboot completion debug install uninstall help version ;;
             esac
             ;;
     esac

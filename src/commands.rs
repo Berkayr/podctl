@@ -198,6 +198,11 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("bar", &[], STREAMING, &[], "[options]",
         &["--format", "--once", "--low", "--low-color", "--away", "--prefix"],
         "a line per change for status bars", Ready),
+    cmd!("gestures", &[], STREAMING,
+        &[opt("on|off|status|arm|test", &["on", "off", "status", "arm", "test"]), opt("seconds", &[])], &[],
+        "answer with a nod or a shake", Ready),
+    cmd!("heart", &[], STREAMING, &[], "[--watch]", &["--watch"],
+        "heart rate (AirPods Pro 3)", Ready),
     cmd!("ble", &[], STREAMING, &[opt("on|off", ON_OFF)], &[],
         "listen for the case over LE", Ready),
 

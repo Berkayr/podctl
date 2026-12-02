@@ -94,6 +94,8 @@ pub fn print_verb(verb: &str) -> i32 {
         "meter" => METER,
         "bar" => BAR,
         "ble" => BLE,
+        "gestures" => GESTURES,
+        "heart" => HEART,
         "one-bud-anc" => ONE_BUD_ANC,
         "chime" => CHIME,
         "auto-anc" => AUTO_ANC,
@@ -704,6 +706,54 @@ sends is dropped. The key stays in ~/.local/state/podctl/, mode 0600.
 The setting lives in ~/.config/podctl/daemon.toml and can be edited
 there too, next to 'ear_detection' and 'mic'. A running daemon picks up
 a change within a few seconds; no restart needed.
+";
+
+const GESTURES: &str = "\
+podctl gestures — answer with a nod or a shake (AirPods Pro, AirPods 4)
+
+The buds stream their motion sensors only while you ask for it, and a
+nod or a shake in that time is told to podctl. It is for the moments
+an answer is wanted: a call, a notification. One detection ends the
+listening.
+
+    podctl gestures               # settings and whether it is listening
+    podctl gestures on|off        # let notifications arm it by themselves
+    podctl gestures arm [secs]    # listen now, for 20s unless told otherwise
+    podctl gestures test [secs]   # show every detection live, run nothing
+
+'on' and 'off' only decide whether a notification may start the
+listening; 'arm' and 'test' work either way. While 'test' runs it also
+prints once a second what the sensor saw (peak turn rate, shaking of the
+whole body), which is what to look at when a gesture is missed or fires
+while walking.
+
+What a gesture does is a shell command in ~/.config/podctl/gestures.toml:
+
+    enabled = true
+    nod = \"playerctl play-pause\"
+    shake = \"makoctl dismiss\"
+
+The command gets PODCTL_GESTURE (nod or shake) and PODCTL_ACTION
+(accept or decline). Thresholds can be tuned in the same file; see the
+README. 'podctl watch' prints each gesture as an event.
+
+Needs the daemon. Motion costs battery, and heart rate (podctl heart)
+cannot run while gestures are listening.
+";
+
+const HEART: &str = "\
+podctl heart — heart rate from the AirPods Pro 3
+
+Asks the buds for their pulse sensor, prints the first reading and lets
+the sensor go. Both buds should be in your ears; it takes several
+seconds before the sensor has a pulse.
+
+    podctl heart                  # one reading
+    podctl heart --watch          # keep printing until Ctrl-C
+    podctl --json heart --watch   # one JSON object per reading
+
+The latest reading is also in 'podctl status' while someone is reading.
+Needs the daemon.
 ";
 
 const PING: &str = "\

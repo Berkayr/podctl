@@ -15,6 +15,7 @@ mod fmt;
 mod help;
 mod install;
 mod meter;
+mod sensors_cli;
 mod standalone;
 mod tray_cli;
 
@@ -192,6 +193,14 @@ fn run(mut args: Vec<String>) -> Result<i32, CliError> {
         }
         Some("bar") => {
             return Ok(bar::run(&args[1..]));
+        }
+        Some("gestures") => {
+            check_args("gestures", &args[1..])?;
+            return sensors_cli::gestures(&args[1..], out);
+        }
+        Some("heart") => {
+            check_args("heart", &args[1..])?;
+            return sensors_cli::heart(&args[1..], out);
         }
         Some("ble") => {
             return ble_switch(args.get(1).map(String::as_str), out);

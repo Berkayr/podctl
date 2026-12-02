@@ -9,6 +9,7 @@ pub mod commands;
 pub mod completions;
 pub mod config;
 pub mod exitcode;
+pub mod gestures;
 pub mod ipc;
 pub mod json;
 pub mod keys;

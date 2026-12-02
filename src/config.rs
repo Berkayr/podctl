@@ -106,11 +106,15 @@ pub fn set_mic(mic: MicSelection) -> std::io::Result<()> {
 
 /// Write one key, keeping whatever else the file holds.
 fn set(key: &str, value: &str) -> std::io::Result<()> {
-    let p = path();
+    set_in(&path(), key, value)
+}
+
+/// The same in any settings file of the same shape.
+pub fn set_in(p: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let old = std::fs::read_to_string(p).unwrap_or_default();
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in old.lines() {
@@ -132,7 +136,7 @@ fn set(key: &str, value: &str) -> std::io::Result<()> {
     if !replaced {
         lines.push(format!("{key} = {value}"));
     }
-    let mut f = std::fs::File::create(&p)?;
+    let mut f = std::fs::File::create(p)?;
     for line in lines {
         writeln!(f, "{line}")?;
     }

@@ -306,19 +306,21 @@ pub fn available_codecs(card: &CardInfo) -> Vec<String> {
 
 pub fn set_latency_offset(card: &CardInfo, ms: i32) -> anyhow::Result<()> {
     let usec = (ms as i64).saturating_mul(1_000).to_string();
-    let _ = pactl(&[
-        "set-port-latency-offset",
-        &card.name,
-        "headphone-output",
-        &usec,
-    ]);
-    let _ = pactl(&[
-        "set-port-latency-offset",
-        &card.name,
-        "headphone-hf-output",
-        &usec,
-    ]);
-    Ok(())
+    let output = "headphone-output";
+    let hands_free = "headphone-hf-output";
+    let write = |port| pactl(&["set-port-latency-offset", &card.name, port, &usec]);
+    match (write(output), write(hands_free)) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Err(output_err), Err(hands_free_err)) => anyhow::bail!(
+            "latency offset update failed on both ports. {output_err}. {hands_free_err}"
+        ),
+        (Ok(_), Err(err)) => {
+            anyhow::bail!("partial latency offset update. pactl accepted {output}. {err}")
+        }
+        (Err(err), Ok(_)) => {
+            anyhow::bail!("partial latency offset update. pactl accepted {hands_free}. {err}")
+        }
+    }
 }
 
 pub fn snapshot(addr: &str) -> AudioState {

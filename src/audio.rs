@@ -1,4 +1,8 @@
-use std::process::{Command, Stdio};
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::model::{AudioState, Profile};
 
@@ -29,9 +33,14 @@ fn bluez_prefix(kind: &str, addr: &str) -> String {
 /// The sink of the device at `addr`, or `None` when it has none — it is
 /// disconnected, or its card sits in the `off` profile.
 pub fn sink_for(addr: &str) -> Option<SinkInfo> {
-    let default = default_sink_name().ok();
-    let out = pactl(&["list", "sinks", "short"]).ok()?;
-    pick_sink(&out, addr, default.as_deref())
+    find_sink(addr, |args| pactl(args).ok())
+}
+
+fn find_sink(addr: &str, mut run: impl FnMut(&[&str]) -> Option<String>) -> Option<SinkInfo> {
+    let out = run(&["list", "sinks", "short"])?;
+    let mut sink = pick_sink(&out, addr, None)?;
+    sink.is_default = run(&["get-default-sink"]).is_some_and(|name| name.trim() == sink.name);
+    Some(sink)
 }
 
 fn pick_sink(out: &str, addr: &str, default: Option<&str>) -> Option<SinkInfo> {
@@ -83,22 +92,20 @@ fn sink_state(out: &str, addr: &str) -> Option<bool> {
 /// one from the other left `profile`, `codec` and `latency` with
 /// "no AirPods card found" and no way back.
 pub fn card_for(addr: &str) -> Option<CardInfo> {
+    find_card(addr, |args| pactl(args).ok())
+}
+
+fn find_card(addr: &str, mut run: impl FnMut(&[&str]) -> Option<String>) -> Option<CardInfo> {
     let target = format!("bluez_card.{}", addr.replace(':', "_"));
-    let out = pactl(&["list", "cards"]).ok()?;
+    let out = run(&["list", "cards"])?;
     let mut card = parse_card_block(&out, &target)?;
     if card.codec.is_none() {
         // The plain `a2dp-sink` profile doesn't name its codec, and it
         // is not always AAC — without AAC built in, PipeWire runs SBC
         // in it.
-        card.codec = running_codec(addr);
+        card.codec = run(&["list", "sinks"]).and_then(|out| parse_sink_codec(&out, addr));
     }
     Some(card)
-}
-
-/// What the sink of the device at `addr` is actually encoding with.
-fn running_codec(addr: &str) -> Option<String> {
-    let out = pactl(&["list", "sinks"]).ok()?;
-    parse_sink_codec(&out, addr)
 }
 
 fn parse_sink_codec(out: &str, addr: &str) -> Option<String> {
@@ -322,12 +329,41 @@ pub fn set_latency_offset(card: &CardInfo, ms: i32) -> anyhow::Result<()> {
 }
 
 pub fn snapshot(addr: &str) -> AudioState {
-    let Some(sink) = sink_for(addr) else {
+    snapshot_with(addr, |args| pactl(args).ok())
+}
+
+/// A successful empty listing clears the cache; a failed refresh leaves it alone.
+pub fn snapshot_for_cache(addr: &str) -> Option<AudioState> {
+    checked_snapshot(addr, pactl)
+}
+
+fn checked_snapshot(
+    addr: &str,
+    mut query: impl FnMut(&[&str]) -> anyhow::Result<String>,
+) -> Option<AudioState> {
+    let mut valid = true;
+    let snapshot = snapshot_with(addr, |args| {
+        if !valid {
+            return None;
+        }
+        query(args)
+            .inspect_err(|error| {
+                tracing::debug!(%error, "audio snapshot failed");
+                valid = false;
+            })
+            .ok()
+    });
+    valid.then_some(snapshot)
+}
+
+fn snapshot_with(addr: &str, mut run: impl FnMut(&[&str]) -> Option<String>) -> AudioState {
+    let Some(sink) = find_sink(addr, &mut run) else {
         return AudioState::default();
     };
-    let card = card_for(addr);
-    let volume_percent = parse_sink_volume_percent(&sink.name);
-    let muted = parse_sink_mute(&sink.name);
+    let card = find_card(addr, &mut run);
+    let volume_percent =
+        run(&["get-sink-volume", &sink.name]).and_then(|out| parse_volume_percent(&out));
+    let muted = run(&["get-sink-mute", &sink.name]).is_some_and(|out| out.contains("yes"));
     let (profile, codec, available) = match &card {
         Some(c) => (
             logical_profile(&c.active_profile),
@@ -359,35 +395,88 @@ fn logical_profile(active: &str) -> Option<Profile> {
     }
 }
 
-fn parse_sink_volume_percent(name: &str) -> Option<u8> {
-    let out = pactl(&["get-sink-volume", name]).ok()?;
+fn parse_volume_percent(out: &str) -> Option<u8> {
     let pct = out.split('%').next()?.rsplit([' ', '/']).next()?.trim();
     pct.parse::<u8>().ok().map(|v| v.min(150))
 }
 
-fn parse_sink_mute(name: &str) -> bool {
-    pactl(&["get-sink-mute", name])
-        .map(|s| s.contains("yes"))
-        .unwrap_or(false)
-}
+const PACTL_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn pactl(args: &[&str]) -> anyhow::Result<String> {
     tracing::debug!(?args, "pactl");
     // pactl's gettext-translated booleans ("Mute: yes" → "Mute: ja" on a
     // German system) and translated mute/profile labels break the parser
     // on non-C locales. Force C across the board.
-    let out = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| anyhow::anyhow!("pactl not in PATH? ({e})"))?;
+    let mut command = Command::new("pactl");
+    command.env("LC_ALL", "C").args(args);
+    let out = output_within(command, PACTL_TIMEOUT)
+        .map_err(|e| anyhow::anyhow!("pactl not in PATH? ({e})"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "pactl {args:?} timed out after {}s",
+                PACTL_TIMEOUT.as_secs()
+            )
+        })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("pactl {:?} failed: {}", args, err.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn output_within(mut command: Command, timeout: Duration) -> io::Result<Option<Output>> {
+    // Drain both streams while the child runs, even if a listing fills its buffer.
+    let (mut stdout, stdout_writer) = UnixStream::pair()?;
+    let (mut stderr, stderr_writer) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(stdout_writer))
+        .stderr(OwnedFd::from(stderr_writer))
+        .spawn()?;
+    drop(command);
+
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        loop {
+            let status = child.try_wait()?;
+            let progress = read_chunk(&mut stdout, &mut out)? | read_chunk(&mut stderr, &mut err)?;
+            if !progress && let Some(status) = status {
+                return Ok(Some(Output {
+                    status,
+                    stdout: out,
+                    stderr: err,
+                }));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            if !progress {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })();
+    if !matches!(result, Ok(Some(_))) {
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
+}
+
+fn read_chunk(stream: &mut UnixStream, output: &mut Vec<u8>) -> io::Result<bool> {
+    let mut buf = [0; 8192];
+    match stream.read(&mut buf) {
+        Ok(len) => {
+            output.extend_from_slice(&buf[..len]);
+            Ok(len != 0)
+        }
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(true),
+        Err(err) => Err(err),
+    }
 }
 
 /// A command that writes raw s16le samples of everything playing to
@@ -469,6 +558,33 @@ mod tests {
         set_codec, sink_state,
     };
     use crate::ipc::ErrorCode;
+
+    #[test]
+    fn an_empty_audio_list_clears_the_cache_but_a_failed_list_does_not() {
+        let addr = "AA:BB:CC:DD:EE:01";
+        let empty = super::checked_snapshot(addr, |args| {
+            assert_eq!(args, ["list", "sinks", "short"]);
+            Ok(String::new())
+        });
+        assert_eq!(empty, Some(crate::model::AudioState::default()));
+        let failed = super::checked_snapshot(addr, |_| anyhow::bail!("connection refused"));
+        assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn pactl_output_drains_both_streams_even_when_the_buffers_fill() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
+        ]);
+        let out = super::output_within(command, super::PACTL_TIMEOUT)
+            .unwrap()
+            .expect("large output timed out");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 262144);
+        assert_eq!(out.stderr.len(), 262144);
+    }
 
     /// The error kind is read off the message, so the two shapes this
     /// module produces have to stay distinguishable.

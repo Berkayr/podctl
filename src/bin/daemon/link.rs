@@ -69,7 +69,7 @@ pub async fn run(daemon: Arc<Daemon>) {
         // BlueZ + PipeWire calls are sync subprocess work; park them on
         // a blocking thread so we don't stall the runtime if pactl is slow.
         let refresh = tokio::task::spawn_blocking(snapshot_now).await.ok();
-        if let Some(snap) = refresh {
+        if let Some((mut snap, audio_fresh)) = refresh {
             let prev_addr_for_event = prev_addr.clone();
             let snap_addr = snap.address.clone();
             let snap_connected = snap.connected;
@@ -79,6 +79,9 @@ pub async fn run(daemon: Arc<Daemon>) {
             // every battery frame after a poll re-announce the lid edge.
             {
                 let mut s = daemon.state.write().await;
+                if !audio_fresh && snap.address == s.address && snap_connected == s.connected {
+                    snap.audio = std::mem::take(&mut s.audio);
+                }
                 let cached_battery = s.battery;
                 let cached_battery_at = s.battery_at;
                 let cached_aap = s.aap_linked;
@@ -404,7 +407,7 @@ fn backoff(fails: u32) -> Duration {
 
 /// Build a full DeviceState by querying BlueZ + PipeWire right now.
 /// Returns the default (everything empty) when no AirPods are paired.
-fn snapshot_now() -> podctl::DeviceState {
+fn snapshot_now() -> (podctl::DeviceState, bool) {
     let mut s = podctl::DeviceState::default();
     if let Some(dev) = bluez::primary_airpods() {
         s.address = Some(dev.address.clone());
@@ -415,17 +418,19 @@ fn snapshot_now() -> podctl::DeviceState {
     } else {
         s.capabilities = Capabilities::default();
     }
-    s.audio = match s.address.clone() {
-        Some(addr) => audio::snapshot(&addr),
-        None => Default::default(),
-    };
+    let audio = s.address.as_deref().map_or_else(
+        || Some(podctl::model::AudioState::default()),
+        audio::snapshot_for_cache,
+    );
+    let audio_fresh = audio.is_some();
+    s.audio = audio.unwrap_or_default();
     s.updated_at = now_secs();
     debug!(
         connected = s.connected,
         addr = s.address.as_deref().map(redact_mac).unwrap_or_default(),
         "snapshot refreshed"
     );
-    s
+    (s, audio_fresh)
 }
 
 /// Apple-OUI only — keep the vendor visible in logs, drop the device-unique bytes.

@@ -142,3 +142,173 @@ fn the_overview_lists_every_command() {
         "four commands are not implemented; the overview should say so four times"
     );
 }
+
+fn auto_anc_exchange(
+    mode: podctl::model::Mode,
+    replies: &[(&str, Option<podctl::ipc::Response>)],
+) -> (Output, serde_json::Value) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "podctl-{}-{}",
+        std::process::id(),
+        std::thread::current().name().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = UnixListener::bind(dir.join("podctl.sock")).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_podctl"))
+        .args(["--json", "auto-anc", "50"])
+        .env("XDG_RUNTIME_DIR", &dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut state = podctl::model::DeviceState {
+        aap_linked: true,
+        ..podctl::model::DeviceState::default()
+    };
+    state.capabilities.has_adaptive = true;
+    state.settings.mode = Some(mode);
+    let status = ("status", Some(podctl::ipc::Response::State(state)));
+    for (op, reply) in std::iter::once(&status).chain(replies) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match socket.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("waiting for {op}: {err}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["op"], *op);
+        match *op {
+            "set_mode" => assert_eq!(request["mode"], "adaptive"),
+            "set_auto_anc_level" => assert_eq!(request["level"], 50),
+            _ => {}
+        }
+        if let Some(reply) = reply {
+            writeln!(stream, "{}", serde_json::to_string(reply).unwrap()).unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "unexpected extra request"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    let json = serde_json::from_slice(&out.stdout).unwrap();
+    (out, json)
+}
+
+#[test]
+fn auto_anc_reports_a_confirmed_switch_when_adjustment_fails() {
+    use podctl::ipc::{ErrorCode, Response};
+    use podctl::model::Mode;
+
+    let (out, json) = auto_anc_exchange(
+        Mode::Transparency,
+        &[
+            ("set_mode", Some(Response::Done)),
+            (
+                "set_auto_anc_level",
+                Some(Response::err_code(ErrorCode::Backend, "send failed")),
+            ),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(71));
+    assert_eq!(json["data"]["code"], "backend");
+    let message = json["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Adaptive mode was confirmed"),
+        "FAILED: {json}"
+    );
+    assert!(message.contains("send failed"), "{json}");
+}
+
+#[test]
+fn auto_anc_stops_if_the_switch_fails() {
+    use podctl::ipc::{ErrorCode, Response};
+    use podctl::model::Mode;
+
+    let (out, json) = auto_anc_exchange(
+        Mode::Transparency,
+        &[(
+            "set_mode",
+            Some(Response::err_code(ErrorCode::Backend, "mode failed")),
+        )],
+    );
+    assert_eq!(out.status.code(), Some(71));
+    assert_eq!(json["data"]["message"], "auto-anc: mode failed");
+}
+
+#[test]
+fn auto_anc_does_not_claim_a_switch_if_already_adaptive() {
+    use podctl::ipc::{ErrorCode, Response};
+    use podctl::model::Mode;
+
+    let (out, json) = auto_anc_exchange(
+        Mode::Adaptive,
+        &[(
+            "set_auto_anc_level",
+            Some(Response::err_code(ErrorCode::Backend, "send failed")),
+        )],
+    );
+    assert_eq!(out.status.code(), Some(71));
+    assert_eq!(json["data"]["message"], "send failed");
+}
+
+#[test]
+fn auto_anc_reports_an_unknown_result_if_the_second_reply_is_lost() {
+    use podctl::ipc::Response;
+    use podctl::model::Mode;
+
+    let (out, json) = auto_anc_exchange(
+        Mode::Transparency,
+        &[
+            ("set_mode", Some(Response::Done)),
+            ("set_auto_anc_level", None),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(69));
+    let message = json["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Adaptive mode was confirmed"),
+        "FAILED: {json}"
+    );
+    assert!(message.contains("adjustment result unknown"), "{json}");
+}
+
+#[test]
+fn auto_anc_keeps_the_success_envelope() {
+    use podctl::ipc::Response;
+    use podctl::model::Mode;
+
+    let (out, json) = auto_anc_exchange(
+        Mode::Transparency,
+        &[
+            ("set_mode", Some(Response::Done)),
+            ("set_auto_anc_level", Some(Response::Done)),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        json,
+        serde_json::json!({"schema": 1, "ok": true, "kind": "done", "data": {}})
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("switched to adaptive").count(), 1);
+}

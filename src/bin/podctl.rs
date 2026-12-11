@@ -228,18 +228,33 @@ fn run(mut args: Vec<String>) -> Result<i32, CliError> {
         }
         None => parse_verb(&verb, &args[1..])?,
     };
-    if let Request::SetAutoAncLevel { .. } = request {
-        adaptive_first(&verb)?;
-    }
+    let switched = matches!(request, Request::SetAutoAncLevel { .. }) && adaptive_first(&verb)?;
     // Twenty seconds of silence otherwise, with nothing to say whether
     // anything is happening.
     if let Request::Pair { address: None, .. } = &request {
         eprintln!("{PROG}: looking for AirPods in pairing mode (about 15s)…");
     }
-    let response = match try_daemon(&verb, &request)? {
+    let reply = try_daemon(&verb, &request).map_err(|mut err| {
+        if switched {
+            let result = if err.code == exitcode::USAGE {
+                "adjustment rejected"
+            } else {
+                "adjustment result unknown"
+            };
+            err.msg = format!("Adaptive mode was confirmed; {result}: {}", err.msg);
+        }
+        err
+    });
+    let mut response = match reply? {
         Some(resp) => resp,
         None => standalone::dispatch(&request),
     };
+    if switched && let Response::Err(info) = &mut response {
+        info.message = format!(
+            "Adaptive mode was confirmed; adjustment failed: {}",
+            info.message
+        );
+    }
     handle_response(&verb, response, out)
 }
 
@@ -653,10 +668,10 @@ fn parse_auto_anc(rest: &[String], verb: &str) -> Result<u8, CliError> {
 
 /// The slider only does anything in Adaptive, so setting it switches
 /// there first, as iOS shows it only under Adaptive.
-fn adaptive_first(verb: &str) -> Result<(), CliError> {
+fn adaptive_first(verb: &str) -> Result<bool, CliError> {
     let s = current_state(verb)?;
     if !s.aap_linked || !s.capabilities.has_adaptive || s.settings.mode == Some(Mode::Adaptive) {
-        return Ok(());
+        return Ok(false);
     }
     match try_daemon(
         verb,
@@ -668,12 +683,12 @@ fn adaptive_first(verb: &str) -> Result<(), CliError> {
             exit_code_for(info.code),
             with_verb(verb, &info.message),
         )),
-        Some(_) => {
+        Some(Response::Done) => {
             eprintln!("{PROG}: {}", with_verb(verb, "switched to adaptive"));
-            Ok(())
+            Ok(true)
         }
         // The setting needs the daemon too and will say so.
-        None => Ok(()),
+        _ => Ok(false),
     }
 }
 

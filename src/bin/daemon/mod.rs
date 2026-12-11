@@ -895,8 +895,9 @@ async fn audio_set_latency(d: &Daemon, ms: i32) -> Response {
     let Some(addr) = audio_address(d).await else {
         return Response::err(NO_ADDRESS);
     };
+    let target = addr.clone();
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let card = podctl::audio::card_for(&addr)
+        let card = podctl::audio::card_for(&target)
             .ok_or_else(|| anyhow::anyhow!(podctl::audio::nothing_to_act_on("card")))?;
         podctl::audio::set_latency_offset(&card, ms)
     })
@@ -904,8 +905,11 @@ async fn audio_set_latency(d: &Daemon, ms: i32) -> Response {
     match res {
         Ok(Ok(())) => {
             let mut s = d.state.write().await;
-            s.audio.latency_offset_ms = ms;
-            Daemon::touch(&mut s);
+            if s.address.as_deref() == Some(addr.as_str()) {
+                s.audio.latency_offset_ms = ms;
+                s.audio.latency_offset_status = podctl::model::LatencyOffsetStatus::Requested;
+                Daemon::touch(&mut s);
+            }
             Response::ok_done()
         }
         Ok(Err(e)) => audio_err(e.to_string()),

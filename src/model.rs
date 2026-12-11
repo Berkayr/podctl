@@ -304,6 +304,20 @@ pub struct AudioState {
     pub available_codecs: Vec<String>,
     pub is_default_sink: bool,
     pub latency_offset_ms: i32,
+    #[serde(default)]
+    pub latency_offset_status: LatencyOffsetStatus,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum LatencyOffsetStatus {
+    #[default]
+    Unavailable,
+    Requested,
+    ActivePort {
+        port: String,
+        offset_usec: i64,
+    },
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

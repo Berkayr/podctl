@@ -1,6 +1,11 @@
 use std::process::{Command, Stdio};
 
-use crate::model::{AudioState, Profile};
+use serde_json::Value;
+
+use crate::model::{AudioState, LatencyOffsetStatus, Profile};
+
+const OUTPUT_PORT: &str = "headphone-output";
+const HANDS_FREE_PORT: &str = "headphone-hf-output";
 
 #[derive(Clone, Debug)]
 pub struct SinkInfo {
@@ -306,8 +311,8 @@ pub fn available_codecs(card: &CardInfo) -> Vec<String> {
 
 pub fn set_latency_offset(card: &CardInfo, ms: i32) -> anyhow::Result<()> {
     let usec = (ms as i64).saturating_mul(1_000).to_string();
-    let output = "headphone-output";
-    let hands_free = "headphone-hf-output";
+    let output = OUTPUT_PORT;
+    let hands_free = HANDS_FREE_PORT;
     let write = |port| pactl(&["set-port-latency-offset", &card.name, port, &usec]);
     match (write(output), write(hands_free)) {
         (Ok(_), Ok(_)) => Ok(()),
@@ -338,6 +343,10 @@ pub fn snapshot(addr: &str) -> AudioState {
         ),
         None => (None, None, Vec::new()),
     };
+    let (latency_offset_ms, latency_offset_status) = card
+        .as_ref()
+        .and_then(|card| active_port_latency(&sink, card))
+        .unwrap_or_default();
     AudioState {
         volume_percent,
         muted,
@@ -345,8 +354,49 @@ pub fn snapshot(addr: &str) -> AudioState {
         codec,
         available_codecs: available,
         is_default_sink: sink.is_default,
-        latency_offset_ms: 0,
+        latency_offset_ms,
+        latency_offset_status,
     }
+}
+
+fn active_port_latency(sink: &SinkInfo, card: &CardInfo) -> Option<(i32, LatencyOffsetStatus)> {
+    let port = match logical_profile(&card.active_profile)? {
+        Profile::HighQuality => OUTPUT_PORT,
+        Profile::Headset => HANDS_FREE_PORT,
+        Profile::Off => return None,
+    };
+    let sink = pactl_json_entry("sinks", &sink.name)?;
+    // PipeWire can report zero for a port without a matching output node.
+    if json_name(&sink["active_port"]) != Some(port) {
+        return None;
+    }
+    let info = pactl_json_entry("cards", &card.name)?;
+    if json_name(&info["active_profile"]) != Some(card.active_profile.as_str()) {
+        return None;
+    }
+    let offset = &info["ports"][port]["latency_offset"];
+    let offset_usec = match offset.as_str() {
+        Some(value) => value.strip_suffix(" usec")?.parse::<i64>().ok()?,
+        None => offset.as_i64()?,
+    };
+    let ms = i32::try_from(offset_usec / 1_000).ok()?;
+    Some((
+        ms,
+        LatencyOffsetStatus::ActivePort {
+            port: port.to_string(),
+            offset_usec,
+        },
+    ))
+}
+
+fn pactl_json_entry(kind: &str, name: &str) -> Option<Value> {
+    let json = pactl(&["--format=json", "list", kind]).ok()?;
+    let entries: Vec<Value> = serde_json::from_str(&json).ok()?;
+    entries.into_iter().find(|entry| entry["name"] == name)
+}
+
+fn json_name(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value["name"].as_str())
 }
 
 fn logical_profile(active: &str) -> Option<Profile> {

@@ -219,6 +219,14 @@ podctl --json <cmd>           machine-readable response (every command)
 | `podctl default` | set as default sink |
 | `podctl latency <ms>` | sink latency offset |
 
+In `podctl --json status`, `data.audio.latency_offset_ms` is an integer
+in milliseconds. Check `data.audio.latency_offset_status.source` to see
+where it came from. `requested` is the value just written by the daemon.
+`active_port` is a readback from the current output and includes the
+`port` name and the exact `offset_usec`. `unavailable` means the current
+port could not be read and the numeric field uses its zero fallback.
+To compare A2DP and headset offsets, read each with its profile active.
+
 ### Streaming + meta
 
 | Command | What it does |

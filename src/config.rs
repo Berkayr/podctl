@@ -1,7 +1,9 @@
 //! The daemon's settings file, `~/.config/podctl/daemon.toml`.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use crate::model::{MicSelection, PodSettings};
 
@@ -106,11 +108,38 @@ pub fn set_mic(mic: MicSelection) -> std::io::Result<()> {
 
 /// Write one key, keeping whatever else the file holds.
 fn set(key: &str, value: &str) -> std::io::Result<()> {
-    let p = path();
+    set_in(&path(), key, value, || {})
+}
+
+fn set_in(p: &Path, key: &str, value: &str, after_read: impl FnOnce()) -> std::io::Result<()> {
+    let resolved;
+    let p = if fs::symlink_metadata(p).is_ok_and(|meta| meta.is_symlink()) {
+        resolved = fs::canonicalize(p)?;
+        resolved.as_path()
+    } else {
+        p
+    };
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir)?;
     }
-    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    // Keep the lock on a separate inode so it survives replacement of the config.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(p.with_extension("toml.lock"))?;
+    lock.lock()?;
+    let (old, permissions) = match File::open(p) {
+        Ok(file) => {
+            let permissions = file.metadata()?.permissions();
+            (std::io::read_to_string(file)?, Some(permissions))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => (String::new(), None),
+        Err(err) => return Err(err),
+    };
+    after_read();
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in old.lines() {
@@ -132,11 +161,32 @@ fn set(key: &str, value: &str) -> std::io::Result<()> {
     if !replaced {
         lines.push(format!("{key} = {value}"));
     }
-    let mut f = std::fs::File::create(&p)?;
-    for line in lines {
-        writeln!(f, "{line}")?;
+    let temp = p.with_extension("toml.tmp");
+    // Only the lock holder owns the temporary file, including after a crash.
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    Ok(())
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        for line in lines {
+            writeln!(file, "{line}")?;
+        }
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        fs::rename(&temp, p)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -188,5 +238,115 @@ mod tests {
         assert!(!cfg.ble);
         assert_eq!(from_text("mic = nonsense").mic, MicSelection::Auto);
         assert!(from_text("ear_detection = nonsense").ear_detection);
+    }
+
+    fn with_temp_config(name: &str, test: impl FnOnce(&std::path::Path)) {
+        let home =
+            std::env::temp_dir().join(format!("podctl-config-{}-{name}", std::process::id()));
+        let path = home.join("podctl/daemon.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&path)));
+        std::fs::remove_dir_all(&home).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn concurrent_config_writers_keep_both_preferences() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let preferences = [("ble", "false"), ("mic", "left")];
+        let mut results = Vec::new();
+        for first in [0, 1] {
+            with_temp_config(&format!("concurrent-{first}"), |path| {
+                std::fs::write(path, "ble = true\nmic = auto\nother = 42\n").unwrap();
+                let home = path.parent().unwrap().parent().unwrap();
+                let started = home.join("writer-started");
+                let (key, value) = preferences[first];
+                let mut other = None;
+                super::set_in(path, key, value, || {
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "config::tests::config_writer_test_child"])
+                        .env("XDG_CONFIG_HOME", home)
+                        .env("PODCTL_TEST_CONFIG_KEY", preferences[1 - first].0)
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !started.exists() {
+                        assert!(Instant::now() < deadline, "second writer never started");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    other = Some(child);
+                })
+                .unwrap();
+                let out = other.unwrap().wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                results.push(std::fs::read_to_string(path).unwrap());
+            });
+        }
+        for text in results {
+            let config = from_text(&text);
+            assert!(!config.ble, "FAILED: BLE preference lost in {text:?}");
+            assert_eq!(config.mic, MicSelection::AlwaysLeft, "FAILED: {text:?}");
+            assert!(text.contains("other = 42"));
+        }
+    }
+
+    #[test]
+    fn config_writer_test_child() {
+        let Ok(key) = std::env::var("PODCTL_TEST_CONFIG_KEY") else {
+            return;
+        };
+        std::fs::write(crate::xdg::config_home().join("writer-started"), "").unwrap();
+        match key.as_str() {
+            "ble" => super::set_ble(false).unwrap(),
+            "mic" => super::set_mic(MicSelection::AlwaysLeft).unwrap(),
+            _ => panic!("unexpected test key"),
+        }
+    }
+
+    #[test]
+    fn config_updates_preserve_unreadable_bytes() {
+        with_temp_config("invalid", |path| {
+            let invalid = b"mic = \xff\n";
+            std::fs::write(path, invalid).unwrap();
+            let result = super::set_in(path, "ble", "false", || {});
+            assert!(result.is_err(), "FAILED: unreadable config overwritten");
+            assert_eq!(std::fs::read(path).unwrap(), invalid);
+        });
+    }
+
+    #[test]
+    fn config_updates_preserve_original_if_temp_file_cannot_be_created() {
+        with_temp_config("temp-error", |path| {
+            let old = "mic = auto\n";
+            std::fs::write(path, old).unwrap();
+            std::fs::create_dir(path.with_extension("toml.tmp")).unwrap();
+            let result = super::set_in(path, "ble", "false", || {});
+            assert!(
+                result.is_err(),
+                "FAILED: write succeeded with blocked temp path"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+        });
+    }
+
+    #[test]
+    fn config_updates_can_create_a_missing_file() {
+        with_temp_config("missing", |path| {
+            super::set_in(path, "ble", "false", || {}).unwrap();
+            assert!(!from_text(&std::fs::read_to_string(path).unwrap()).ble);
+        });
     }
 }

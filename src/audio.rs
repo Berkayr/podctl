@@ -86,7 +86,7 @@ pub fn card_for(addr: &str) -> Option<CardInfo> {
     let target = format!("bluez_card.{}", addr.replace(':', "_"));
     let out = pactl(&["list", "cards"]).ok()?;
     let mut card = parse_card_block(&out, &target)?;
-    if card.codec.is_none() {
+    if card.active_profile == "a2dp-sink" {
         // The plain `a2dp-sink` profile doesn't name its codec, and it
         // is not always AAC — without AAC built in, PipeWire runs SBC
         // in it.
